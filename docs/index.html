@@ -4,11 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0b0c">
-<!-- Defense-in-depth: restrict images to same-origin + data: URIs so an agent-authored
-     SVG/image log entry (rendered via <img>) can't passively phone home to an external
-     URL. Only img-src is constrained — script/wasm/style/connect stay unrestricted so
-     the inline module, the blob-imported live UI, the wasm, and the iroh transport keep
-     working. -->
+<!-- Agent-authored images in job logs must not reach external URLs. -->
 <meta http-equiv="Content-Security-Policy" content="img-src 'self' data:">
 <title>botq</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -65,6 +61,7 @@
 
 <script type="module">
 import wbgInit, { init as wasmInit, connect, send, recv, send_only } from './botq_dash_wasm.js';
+import mountUi from './ui/bundle.js';
 
 const KEY = 'botq.token';
 const $ = (id) => document.getElementById(id);
@@ -77,8 +74,6 @@ function setStatus(msg, cls) {
   s.className = cls || '';
 }
 
-// base64url (no padding) <-> bytes/text. The wasm wrapper speaks raw bytes; all
-// JSON framing is assembled here.
 function b64urlToBytes(s) {
   s = s.replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4) s += '=';
@@ -91,27 +86,13 @@ const b64urlToText = (s) => dec.decode(b64urlToBytes(s));
 const jsonBytes = (obj) => enc.encode(JSON.stringify(obj));
 const parse = (bytes) => JSON.parse(dec.decode(bytes));
 
-// The connection plumbing. `request` is one send→recv round-trip; `subscribe`
-// issues `sub_<kind>` then streams every pushed frame to `cb` (first the snapshot,
-// then deltas). A subscription owns the recv stream, so `request` and `subscribe`
-// must not overlap — the bootstrap does all its `request` calls (auth, get_ui)
-// BEFORE handing the UI a subscribe-ONLY handle (see below), which makes that
-// invariant structural rather than a thing the UI has to remember.
 const conn = {
-  async request(obj) { return parse(await send(jsonBytes(obj))); },
   async subscribe(kind, cb) {
     cb(parse(await send(jsonBytes({ op: `sub_${kind}` }))));
     for (;;) cb(parse(await recv()));
   },
-  // A fire-and-forget WRITE: writes on the send half only and awaits NO reply, so it
-  // is safe to call WHILE subscribed — it never races the subscription's recv loop
-  // (the footgun `request` would hit). This is the client→server write channel the UI
-  // uses for `send_triage` / `instruct`. Resolves once the bytes are flushed; a
-  // transport failure rejects.
-  async sendOnly(obj) { await send_only(jsonBytes(obj)); },
+  async send(obj) { await send_only(jsonBytes(obj)); },
 };
-
-let connected = false;
 
 async function start(token) {
   setStatus('decoding token…');
@@ -130,31 +111,15 @@ async function start(token) {
     await connect(target, 'botq-dash/0');
 
     setStatus('authenticating…');
-    const authResp = await conn.request({ auth: t.secret });
+    const authResp = parse(await send(jsonBytes({ auth: t.secret })));
     if (!authResp.ok) return setStatus('auth rejected — wrong secret', 'err');
 
     localStorage.setItem(KEY, token.trim());
     $('forget').classList.remove('hidden');
-    connected = true;
     $('gate').classList.add('hidden');
 
-    setStatus('loading dashboard…');
-    const { ui_b64 } = await conn.request({ op: 'get_ui' });
-    const src = b64urlToText(ui_b64);
-    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-    const mod = await import(url);
-    URL.revokeObjectURL(url);
-
     setStatus('connected', 'ok');
-    // The UI handle: `subscribe` (the read stream) + `send` (fire-and-forget
-    // writes). It deliberately does NOT expose `request` (send→recv), so the UI can't
-    // race a reply-awaiting call against its own subscription's recv loop — that
-    // footgun stays gone by construction. `send` is reply-free, so it composes safely
-    // with an active subscription.
-    await mod.default({
-      subscribe: (kind, cb) => conn.subscribe(kind, cb),
-      send: (obj) => conn.sendOnly(obj),
-    }, $('app'));
+    await mountUi(conn, $('app'));
   } catch (e) {
     setStatus(`error: ${e && e.message ? e.message : e}`, 'err');
   }
@@ -180,20 +145,10 @@ $('forget').addEventListener('click', () => {
 // Older shells cached the page.
 caches.delete('botq-shell-v1');
 
-function startFromFragment() {
-  const fragment = location.hash.slice(1);
-  if (!fragment || fragment.startsWith('/')) return false;
-  history.replaceState(null, '', location.pathname + location.search);
-  if (!connected) start(fragment);
-  return true;
-}
-window.addEventListener('hashchange', startFromFragment);
-if (!startFromFragment()) {
-  const saved = localStorage.getItem(KEY);
-  if (saved) {
-    $('forget').classList.remove('hidden');
-    start(saved);
-  }
+const saved = localStorage.getItem(KEY);
+if (saved) {
+  $('forget').classList.remove('hidden');
+  start(saved);
 }
 </script>
 </body>

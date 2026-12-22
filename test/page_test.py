@@ -11,8 +11,9 @@ from playwright.sync_api import Page, sync_playwright
 DOCS = Path(__file__).resolve().parent.parent / "docs"
 STORAGE_KEY = "botq.token"
 
-STUB_UI = base64.urlsafe_b64encode(b"""
+STUB_UI = """
 export default (_, root) => {
+  globalThis.mountedUi = 'shipped';
   for (const route of ['history', 'queue', 'job/42']) {
     const link = document.createElement('a');
     link.textContent = route;
@@ -25,33 +26,37 @@ export default (_, root) => {
     root.append(link);
   }
 };
-""").decode().rstrip("=")
+"""
+DIALLED_UI = base64.urlsafe_b64encode(b"globalThis.mountedUi = 'dialled'; export default () => {};").decode().rstrip("=")
 STUB_WASM_JS = """
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 export default async function () {}
 export function init() {}
-export async function connect() {}
+export async function connect(target) { globalThis.dialled = target; }
 export async function send(bytes) {
   const req = JSON.parse(dec.decode(bytes));
+  globalThis.ops = [...(globalThis.ops || []), req.op || 'auth'];
   if ('auth' in req) globalThis.auths = (globalThis.auths || 0) + 1;
   if ('auth' in req) return enc.encode(JSON.stringify({ ok: req.auth === 'stub-secret' }));
   if (req.op === 'get_ui') return enc.encode(JSON.stringify({ ui_b64: '%s' }));
+  if (req.op === 'sub_history') return enc.encode(JSON.stringify({ history: { range: { start: 0, end: 3600 }, rows: [], truncated: false } }));
   throw new Error('unexpected request');
 }
 export function recv() { return new Promise(() => {}); }
 export async function send_only() {}
-""" % STUB_UI
+""" % DIALLED_UI
 
 
 
-def make_token(secret: str) -> str:
-    body = json.dumps({"endpoint_id": "stub", "secret": secret}).encode()
+def make_token(secret: str, endpoint_id: str = "stub") -> str:
+    body = json.dumps({"endpoint_id": endpoint_id, "secret": secret}).encode()
     return base64.urlsafe_b64encode(body).decode().rstrip("=")
 
 
 TOKEN = make_token("stub-secret")
 WRONG_TOKEN = make_token("wrong-secret")
+FOREIGN_TOKEN = make_token("stub-secret", "foreign")
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -131,35 +136,67 @@ def test_rejected_token_is_not_kept(page: Page, base: str) -> None:
     assert page.input_value("#token") == ""
 
 
-def test_fragment_token_connects(page: Page, base: str) -> None:
-    page.goto(base + "#" + TOKEN)
-    wait_connected(page)
-    page.wait_for_timeout(500)
-    assert_saved_token_is_not_exposed(page)
 
 
-def test_fragment_on_an_open_page_connects(page: Page, base: str) -> None:
+def save_token(page: Page, base: str) -> None:
     page.goto(base)
-    page.evaluate(f"location.hash = {json.dumps(TOKEN)}")
-    wait_connected(page)
-    assert_saved_token_is_not_exposed(page)
-    page.go_back()
-    assert page.url == base, "the token URL stays in session history"
+    page.evaluate(f"localStorage.setItem({json.dumps(STORAGE_KEY)}, {json.dumps(TOKEN)})")
 
 
-def test_fragment_while_connected_is_ignored(page: Page, base: str) -> None:
-    page.goto(base + "#" + TOKEN)
+def test_non_route_hash_neither_dials_nor_replaces_the_token(page: Page, base: str) -> None:
+    save_token(page, base)
+    page.goto(base + "?link#" + FOREIGN_TOKEN)
     wait_connected(page)
-    page.evaluate(f"location.hash = {json.dumps(WRONG_TOKEN)}")
-    page.wait_for_function("location.hash === ''")
     page.wait_for_timeout(300)
-    assert page.text_content("#status") == "connected"
+    assert page.evaluate("globalThis.dialled") == "stub"
     assert page.evaluate("globalThis.auths") == 1
-    assert WRONG_TOKEN not in page.url
+    assert page.evaluate(f"localStorage.getItem({json.dumps(STORAGE_KEY)})") == TOKEN
+
+
+def test_non_route_hash_without_a_saved_token_shows_the_gate(page: Page, base: str) -> None:
+    page.goto(base + "#" + FOREIGN_TOKEN)
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(300)
+    assert page.evaluate("globalThis.dialled") is None
+    assert page.locator("#gate").is_visible()
+    assert stored(page) == NOTHING_STORED
+
+
+def test_ui_is_the_shipped_module_not_the_endpoints(page: Page, base: str) -> None:
+    save_token(page, base)
+    page.reload()
+    wait_connected(page)
+    assert page.evaluate("globalThis.mountedUi") == "shipped"
+    assert "get_ui" not in page.evaluate("globalThis.ops"), page.evaluate("globalThis.ops")
+
+
+def test_hash_set_on_an_open_page_is_ignored(page: Page, base: str) -> None:
+    save_token(page, base)
+    page.reload()
+    wait_connected(page)
+    page.evaluate(f"location.hash = {json.dumps(FOREIGN_TOKEN)}")
+    page.wait_for_timeout(300)
+    assert page.evaluate("globalThis.dialled") == "stub"
+    assert page.evaluate("globalThis.auths") == 1
+    assert page.evaluate(f"localStorage.getItem({json.dumps(STORAGE_KEY)})") == TOKEN
+
+
+
+def test_shipped_bundle_mounts(page: Page, base: str) -> None:
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    save_token(page, base)
+    page.reload()
+    wait_connected(page)
+    page.locator('a[href="#/queue"]').wait_for()
+    page.wait_for_timeout(300)
+    assert page.evaluate("globalThis.mountedUi") is None
+    assert errors == [], errors
 
 
 def test_navigation_keeps_token_and_route(page: Page, base: str) -> None:
-    page.goto(base + "#" + TOKEN)
+    save_token(page, base)
+    page.reload()
     wait_connected(page)
     for route in ("history", "queue", "job/42"):
         page.locator(f'a[href="#/{route}"]').click()
@@ -174,7 +211,8 @@ def test_navigation_keeps_token_and_route(page: Page, base: str) -> None:
 
 
 def test_forget_token_stops_reconnecting(page: Page, base: str) -> None:
-    page.goto(base + "#" + TOKEN)
+    save_token(page, base)
+    page.reload()
     wait_connected(page)
     page.click("#forget")
     page.wait_for_load_state("networkidle")
@@ -186,16 +224,6 @@ def test_forget_token_stops_reconnecting(page: Page, base: str) -> None:
     assert page.locator("#gate").is_visible()
     assert page.evaluate("globalThis.auths || 0") == 0
 
-
-def test_bad_fragment_keeps_saved_token(page: Page, base: str) -> None:
-    page.goto(base + "#" + TOKEN)
-    wait_connected(page)
-    page.goto(base + "?retry#" + WRONG_TOKEN)
-    page.wait_for_function("document.getElementById('status').textContent.startsWith('auth rejected')")
-    assert_saved_token_is_not_exposed(page)
-    page.reload()
-    wait_connected(page)
-    assert_saved_token_is_not_exposed(page)
 
 
 def test_old_shell_cache_is_erased(page: Page, base: str) -> None:
@@ -213,12 +241,13 @@ TESTS: list[tuple[Callable[[Page, str], None], bool]] = [
     (test_saved_token_reconnects, False),
     (test_pasted_token_is_saved, False),
     (test_rejected_token_is_not_kept, False),
-    (test_fragment_token_connects, False),
-    (test_fragment_on_an_open_page_connects, False),
-    (test_fragment_while_connected_is_ignored, False),
+    (test_non_route_hash_neither_dials_nor_replaces_the_token, False),
+    (test_non_route_hash_without_a_saved_token_shows_the_gate, False),
+    (test_ui_is_the_shipped_module_not_the_endpoints, False),
+    (test_hash_set_on_an_open_page_is_ignored, False),
+    (test_shipped_bundle_mounts, False),
     (test_navigation_keeps_token_and_route, False),
     (test_forget_token_stops_reconnecting, False),
-    (test_bad_fragment_keeps_saved_token, False),
     (test_old_shell_cache_is_erased, True),
 ]
 
@@ -234,6 +263,11 @@ def main() -> None:
                 "**/botq_dash_wasm.js",
                 lambda route: route.fulfill(content_type="text/javascript", body=STUB_WASM_JS),
             )
+            if test is not test_shipped_bundle_mounts:
+                context.route(
+                    "**/ui/bundle.js",
+                    lambda route: route.fulfill(content_type="text/javascript", body=STUB_UI),
+                )
             page = context.new_page()
             try:
                 test(page, base)

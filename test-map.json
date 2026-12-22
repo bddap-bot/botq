@@ -10,6 +10,17 @@
     },
     {
       "paths": [
+        "docs/ui/**",
+        "test/timeline.test.mjs"
+      ],
+      "tests": [
+        "node --test test/timeline.test.mjs",
+        "nix-shell test/shell.nix --run 'python3 test/page_test.py'"
+      ],
+      "why": "the dashboard module's history geometry and safe metadata, and the page that imports it"
+    },
+    {
+      "paths": [
         "docs/index.html",
         "docs/sw.js",
         "test/**"
@@ -17,7 +28,7 @@
       "tests": [
         "nix-shell test/shell.nix --run 'python3 test/page_test.py'"
       ],
-      "why": "the bootstrap saves authenticated tokens, reconnects on reload without exposing them, forgets them on request, and its service worker caches nothing; a stubbed transport stands in for the wasm client"
+      "why": "the page saves authenticated tokens, reconnects on reload without exposing them, forgets them on request, and its service worker caches nothing; only the shipped module runs and a non-route hash never dials; a stubbed transport stands in for the wasm client"
     },
     {
       "paths": [

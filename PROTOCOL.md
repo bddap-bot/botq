@@ -23,17 +23,8 @@ little-endian `u32` byte length, then that many bytes of UTF-8 JSON.
 
 1. `{"auth": "<secret>"}` → `{"ok": true}`, or `{"ok": false}` and the session is
    over.
-2. `{"op": "get_ui"}` → `{"ui_b64": "<base64url>"}`: the source of an ES module
-   whose default export is `async (conn, root)`. The page imports it and calls it
-   with `root`, a DOM element, and `conn`:
-   - `conn.subscribe(kind, cb)` sends `{"op": "sub_<kind>"}` and calls `cb` with
-     every frame the server sends from then on;
-   - `conn.send(obj)` sends one frame and awaits no reply.
-
-   The endpoint packages the UI module with its server release. This bootstrap
-   has no separate dashboard implementation. Each connection selects one
-   subscription; switching subscriptions requires reconnecting.
-3. Select `sub_jobs` or `sub_history` (described below).
+2. Select `sub_jobs` or `sub_history` (described below). Each connection selects
+   one subscription; switching subscriptions requires reconnecting.
 
 ### Queue subscription
 
@@ -60,7 +51,7 @@ not advance automatically.
 {"history":{"range":{"start":1790395200,"end":1790420400},"rows":[],"truncated":false}}
 ```
 
-While subscribed, `conn.send({op: 'history_range', start, end})` selects a new
+While subscribed, the frame `{"op":"history_range","start":…,"end":…}` selects a new
 range and causes a fresh snapshot, even if unchanged. Bounds are integer Unix
 seconds: `start >= 0`, `end > start`, and at most 31 days apart. Invalid JSON,
 operations, or ranges return `{"error":"<message>"}` without changing the range
