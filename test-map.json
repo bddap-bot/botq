@@ -17,7 +17,7 @@
         "node --test test/timeline.test.mjs",
         "nix-shell test/shell.nix --run 'python3 test/page_test.py'"
       ],
-      "why": "the dashboard module's history geometry and safe metadata, and the page that imports it"
+      "why": "the dashboard module's history geometry and scroll restoration, and the page that imports it"
     },
     {
       "paths": [

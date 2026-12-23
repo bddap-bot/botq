@@ -18,4 +18,4 @@ wasm-bindgen --target web --out-dir pkg \
   "${CARGO_TARGET_DIR:-target}"/wasm32-unknown-unknown/release/botq_dash_wasm.wasm
 
 cp pkg/botq_dash_wasm.js pkg/botq_dash_wasm_bg.wasm ../docs/
-echo "refreshed ../docs/botq_dash_wasm.{js,wasm}"
+echo "refreshed ../docs/botq_dash_wasm{.js,_bg.wasm}"

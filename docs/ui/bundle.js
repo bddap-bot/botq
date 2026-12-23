@@ -160,7 +160,7 @@ async function mountOperations(conn, root) {
     return true;
   };
   const lastTouch = (j) => j.resolved_at || j.last_heartbeat || j.claimed_at || j.created_at || 0;
-  const depsOf = (j) => (Array.isArray(j.depends_on) ? j.depends_on : []);
+  const depsOf = (j) => (j.depends_on ?? []).map((d) => d.id);
   const dependentsOf = (id) =>
     [...jobs.values()].filter((j) => depsOf(j).includes(id)).map((j) => j.id);
   const stateDot = (s) => el('span', { textContent: '●', style: `color:${STATE_COLOR[s] || '#9a9a9a'}` });
@@ -358,7 +358,7 @@ async function mountOperations(conn, root) {
     row(dl, 'id', `#${j.id}`);
     row(dl, 'type', j.type);
     row(dl, 'priority', j.priority);
-    if (j.model) row(dl, 'model', `${j.model} (explicit route)`);
+    if (j.model) row(dl, 'model', j.model);
     row(dl, 'status', j.status);
     if (j.remediation === 'unremediated') {
       row(dl, 'remediation', 'UNREMEDIATED');

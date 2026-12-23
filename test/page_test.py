@@ -40,6 +40,7 @@ export async function send(bytes) {
   if ('auth' in req) globalThis.auths = (globalThis.auths || 0) + 1;
   if ('auth' in req) return enc.encode(JSON.stringify({ ok: req.auth === 'stub-secret' }));
   if (req.op === 'get_ui') return enc.encode(JSON.stringify({ ui_b64: '%s' }));
+  if (req.op === 'sub_jobs') return enc.encode(JSON.stringify({ jobs: [{ id: 1, status: 'queued' }, { id: 2, status: 'blocked', depends_on: [{ id: 1, kind: 'hard' }] }] }));
   if (req.op === 'sub_history') return enc.encode(JSON.stringify({ history: { range: { start: 0, end: 3600 }, rows: [], truncated: false } }));
   throw new Error('unexpected request');
 }
@@ -194,6 +195,14 @@ def test_shipped_bundle_mounts(page: Page, base: str) -> None:
     assert errors == [], errors
 
 
+def test_dependencies_link_both_ways(page: Page, base: str) -> None:
+    save_token(page, base)
+    for job, other in ((2, 1), (1, 2)):
+        page.goto(base + f"?{job}#/job/{job}")
+        page.locator(".dep-link", has_text=f"#{other}").wait_for(timeout=5000)
+        assert page.locator(".dep-link").all_text_contents() == [f"#{other}"]
+
+
 def test_navigation_keeps_token_and_route(page: Page, base: str) -> None:
     save_token(page, base)
     page.reload()
@@ -246,6 +255,7 @@ TESTS: list[tuple[Callable[[Page, str], None], bool]] = [
     (test_ui_is_the_shipped_module_not_the_endpoints, False),
     (test_hash_set_on_an_open_page_is_ignored, False),
     (test_shipped_bundle_mounts, False),
+    (test_dependencies_link_both_ways, False),
     (test_navigation_keeps_token_and_route, False),
     (test_forget_token_stops_reconnecting, False),
     (test_old_shell_cache_is_erased, True),
@@ -263,7 +273,7 @@ def main() -> None:
                 "**/botq_dash_wasm.js",
                 lambda route: route.fulfill(content_type="text/javascript", body=STUB_WASM_JS),
             )
-            if test is not test_shipped_bundle_mounts:
+            if test not in (test_shipped_bundle_mounts, test_dependencies_link_both_ways):
                 context.route(
                     "**/ui/bundle.js",
                     lambda route: route.fulfill(content_type="text/javascript", body=STUB_UI),

@@ -5,9 +5,9 @@ The browser (wasm32) iroh client for the botq dashboard. Built output ships in
 Pages serves; the `index.html` bootstrap imports it to dial the native `botq dash`
 endpoint over iroh and run the dashboard UI.
 
-Exports (`src/lib.rs`): `init`, `connect(ticket)`, `send(bytes)` (request→response),
+Exports (`src/lib.rs`): `init`, `connect(ticket, alpn)`, `send(bytes)` (request→response),
 `recv()` (one pushed frame), and `send_only(bytes)` (fire-and-forget client→server
-write — used while subscribed for `send_triage` / `instruct`, since it awaits no reply
+write — used while subscribed, since it awaits no reply
 and so can't race the subscription's recv loop).
 
 ## Rebuild

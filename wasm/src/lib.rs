@@ -88,7 +88,7 @@ async fn connect_inner(ticket: &str, alpn: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Build the connect target from the token's `"<endpoint_id>[@<relay_url>]"` form.
+/// Build the connect target from the ticket's `"<endpoint_id>[@<relay_url>]"` form.
 fn parse_addr(s: &str) -> Result<EndpointAddr> {
     let (id_str, relay) = match s.split_once('@') {
         Some((id, url)) => (id, Some(url)),

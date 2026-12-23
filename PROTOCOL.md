@@ -28,14 +28,16 @@ little-endian `u32` byte length, then that many bytes of UTF-8 JSON.
 
 ### Queue subscription
 
-`{"op": "sub_jobs"}`: the server replies with `{"jobs": [Job, …]}`, then pushes
+`{"op": "sub_jobs"}`: the server replies with `{"jobs": [Job, …]}`, the live jobs, then pushes
    any of
-   - `{"job_delta": Job}` — a job's full new state, keyed by `id`;
+   - `{"job_delta": Job}` — a job's new state without its detail fields, keyed by `id`;
+   - `{"job_detail": Job}` — the watched job's full state;
    - `{"panels": [Panel, …]}` — the full panel set;
    - `{"panel_delta": Panel}` — one panel's new state, keyed by `name`;
    - `{"panel_removed": "<name>"}`.
 
-After `sub_jobs` the client sends only reply-free writes, `{"op": "send_triage" |
+After `sub_jobs` the client sends only `{"op": "watch", "job_id": <int or null>}`,
+which selects the job that `job_detail` follows, and reply-free writes, `{"op": "send_triage" |
 "instruct", "job_id": <int>, "text": "<string>"}`: a note about the job for
 whoever triages the queue, or an instruction to the agent running a `claimed`
 job.
@@ -84,18 +86,20 @@ instruction, result text, log content, or verdict details are sent.
 
 ## Job
 
-Every field except `id` and `status` is optional.
+Every field except `id` and `status` is optional. The detail fields `prompt`, `result`
+and `log` come only in `job_detail`.
 
 | field | type | meaning |
 |---|---|---|
 | `id` | int | |
-| `status` | string | `queued` `blocked` `deferred` `claimed` `verifying` `resolved` `dropped` |
+| `status` | string | `queued` `blocked` `deferred` `claimed` `verifying` `resolved` `dropped` `aborted` `radioactive` |
 | `type`, `model`, `claimed_by`, `session_id` | string | |
-| `priority` | string or int | `beef` is highlighted |
+| `terminal` | bool | finished; left out of the queue list |
+| `priority` | string | |
 | `tokens_spent` | int | |
 | `prompt`, `completion`, `result`, `verdict` | string | the task, a one-line summary, the worker's report, the acceptance check's verdict |
-| `depends_on` | int[] | job ids |
-| `fork_source` | int or string | what this job's session forked from; empty when fresh |
+| `depends_on` | `{"id", "kind"}`[] | job ids; `kind` is `hard` or `soft` |
+| `fork_source` | string | what this job's session forked from; empty when fresh |
 | `created_at`, `claimed_at`, `last_heartbeat`, `resolved_at` | epoch seconds | |
 | `remediation` | string | `unremediated` or `remediated` |
 | `remediation_fix`, `remediation_requeue`, `remediated_by` | string | how it was remediated |

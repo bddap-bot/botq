@@ -131,8 +131,6 @@ $('connect').addEventListener('click', () => {
   start(token);
 });
 
-// Make the page installable (Add to Home Screen / app list on Firefox-Android,
-// which requires a registered SW with a fetch handler). Failure is non-fatal.
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
