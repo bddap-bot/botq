@@ -86,8 +86,8 @@ instruction, result text, log content, or verdict details are sent.
 
 ## Job
 
-Every field except `id` and `status` is optional. The detail fields `prompt`, `result`
-and `log` come only in `job_detail`.
+Every field except `id` and `status` is optional. The detail fields `prompt`, `result`,
+`log`, `instructs`, `wait`, `edges` and `edges_truncated` come only in `job_detail`.
 
 | field | type | meaning |
 |---|---|---|
@@ -103,10 +103,54 @@ and `log` come only in `job_detail`.
 | `created_at`, `claimed_at`, `last_heartbeat`, `resolved_at` | epoch seconds | |
 | `remediation` | string | `unremediated` or `remediated` |
 | `remediation_fix`, `remediation_requeue`, `remediated_by` | string | how it was remediated |
+| `enqueued_by` | `{"kind", "job"}` or null | what created the job; `job` is present when `kind` is `worker` |
 | `log` | LogEntry[] | |
+| `instructs` | `{"marker", "state", "preview", "created_at", "delivered_at"}`[] | messages sent to the job's worker |
+| `wait` | Wait | what the queue holds the job for now |
+| `edges` | Edge[] | directly related jobs, finished ones included: at most 64, live first, then newest |
+| `edges_truncated` | bool | more related jobs exist than `edges` lists |
 
 A LogEntry is `{"kind", "content", "created_at"}`: `kind` `message` is a note sent
 to the job, `image` a `data:image/…` URL, `svg` SVG source, anything else text.
+
+### Wait
+
+One of:
+
+- `{"state": "none"}`: every wait the queue records was checked, and none holds this job;
+- `{"state": "waiting", "kinds": [Kind, …], "since": <epoch seconds or null>}`:
+  `since` is the oldest start among the kinds, null when none has one;
+- `{"state": "unknown"}`: a wait record could not be read.
+
+| kind | waits for |
+|---|---|
+| `dependency` | a job in `depends_on` |
+| `person` | a person's action or decision |
+| `device` | a shared device |
+| `exclusive_lock` | another job's exclusive command; an abandoned wait can show for 90 seconds |
+| `ram`, `admission` | memory; a worker slot or disk space. Both are as of the last pass of the dispatcher, the process that starts workers, so they are current only while a `claimed` job has a recent `last_heartbeat` |
+| `timer` | a set time |
+| `event` | some other event |
+
+A wait names its kind only: no reason, key, device or holder. GPU waits are not
+covered, so `none` does not rule one out. A message to the job can report one, but the
+wait can end without another message, so the page shows such a report with its age and
+never as a current wait. It recognises the newest message whose text, after its sender,
+starts `job <id> is kept off the GPU`, `job <id>'s pid <pid> waits to open the GPU` or
+`job <id> admitted to the GPU`. The first is repeated at least every 5 minutes while the
+wait lasts.
+
+### Heartbeat
+
+`last_heartbeat` is when the dispatcher last saw the worker's process, checked about
+every 15 seconds while the job is `claimed`. It does not show progress. A claim with
+none for 300 seconds is normally queued again.
+
+### Edge
+
+`{"id", "relation", "status"}`: `relation` is `depends_on_hard`, `depends_on_soft`,
+`dependent` (depends on this job) or `child` (created by this job's worker). A job with
+two relations has one edge for each.
 
 ## Panel
 

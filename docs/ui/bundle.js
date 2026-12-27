@@ -8,6 +8,13 @@ const preview = (text) => {
   const compact = String(text || '').trim().replace(/\s+/g, ' ');
   return compact.length > 280 ? compact.slice(0, 280).replace(/\s+\S*$/, '') + '…' : compact;
 };
+const WAIT_LABEL = {
+  person: 'a person', device: 'a shared device', exclusive_lock: 'an exclusive run by another job', ram: 'free memory',
+  admission: 'a worker slot or disk space', event: 'an event',
+};
+const HEARTBEAT_FRESH = 45, HEARTBEAT_LOST = 300, GPU_NOTICE_REPEATS = 360;
+const GPU_NOTICE = /^(?:\[[\w-]+\] |📨 [\w-]+ → [^:]*: )job \d+(?:'s pid \d+)? (is kept off|waits to open|admitted to) the GPU/;
+const secondsSince = (epoch) => Math.max(0, Date.now() / 1000 - epoch);
 const STATE_COLOR = {
   queued: '#9a9a9a', blocked: '#b07cc6', deferred: '#c9a227', claimed: '#4a90d9',
   verifying: '#c9a227', resolved: '#5ec27a', dropped: '#e0584e',
@@ -15,7 +22,7 @@ const STATE_COLOR = {
 
 const fmtAge = (epoch) => {
   if (!epoch) return '';
-  const age = Math.max(0, Date.now() / 1000 - epoch);
+  const age = secondsSince(epoch);
   if (age < 60) return `${Math.floor(age)}s ago`;
   if (age < 3600) return `${Math.floor(age / 60)}m ago`;
   if (age < 86400) return `${Math.floor(age / 3600)}h ago`;
@@ -74,7 +81,7 @@ const STYLE = `
   .jobs-detail dl { display:grid; grid-template-columns:max-content 1fr; gap:7px 14px; margin:0; max-width:820px; }
   .jobs-detail dt { color:#8a8a8a; }
   .jobs-detail dd { margin:0; color:#e6e6e6; word-break:break-word; white-space:pre-wrap; }
-  .jobs-detail .links { display:flex; flex-wrap:wrap; gap:6px; }
+  .need .links { display:flex; flex-wrap:wrap; gap:6px; }
   .dep-link { cursor:pointer; border:1px solid #2a2a2e; border-radius:6px; padding:7px 11px;
     display:inline-flex; align-items:center; min-height:36px;
     color:#7db3e6; background:#141416; font-size:13px; }
@@ -115,6 +122,8 @@ const STYLE = `
   .job-overview p { margin:0; overflow-wrap:anywhere; }
   .job-overview .state { font-size:18px; font-weight:650; }
   .job-overview .label, .job-time { color:#aaa; font-size:12px; }
+  .job-neighbours { display:grid; gap:6px; max-height:34vh; overflow:auto; }
+  .job-neighbours .links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .job-section { max-width:820px; margin:10px 0; border-top:1px solid #34343a; padding-top:8px; }
   summary { cursor:pointer; padding:8px 0; }
   .jobs-group { font-size:14px; margin:12px 0 0; }
@@ -195,7 +204,9 @@ async function mountOperations(conn, root) {
   };
   const close = () => { location.hash = '#/queue'; };
   window.addEventListener('hashchange', () => {
-    openId = hashJobId();
+    const next = hashJobId();
+    if (next !== openId) detailsLoaded.delete(next);
+    openId = next;
     watchError = '';
     watch(openId);
     render();
@@ -270,10 +281,83 @@ async function mountOperations(conn, root) {
     if (value == null || value === '') return;
     dl.append(el('dt', { textContent: label }), el('dd', { textContent: String(value) }));
   };
-  const linkRow = (dl, label, ids) => {
-    if (!ids || !ids.length) return;
-    dl.append(el('dt', { textContent: label }));
-    dl.append(el('dd', {}, el('div', { className: 'links' }, ids.map(depLink))));
+  const statusOf = (id, edges) => edges?.find((e) => e.id === id)?.status || jobs.get(id)?.status;
+  const statusLabel = (id, edges) => {
+    const status = statusOf(id, edges);
+    return status ? STATE_LABEL[status] || status : 'Ended';
+  };
+  const workerText = (j) => {
+    if (j.status === 'verifying') return 'The worker has exited; its result is being checked.';
+    if (j.status !== 'claimed') return null;
+    if (!j.last_heartbeat) return 'No heartbeat recorded yet.';
+    const seen = fmtAge(j.last_heartbeat);
+    if (connectionError) return `Worker process last seen ${seen}.`;
+    const age = secondsSince(j.last_heartbeat);
+    if (age <= HEARTBEAT_FRESH) return `Worker process seen running ${seen}. This shows a process, not progress.`;
+    if (age <= HEARTBEAT_LOST) return `Worker process not seen recently (last ${seen}); the dispatcher may be slow or restarting.`;
+    return `Worker process not verified: last seen ${seen}. The dispatcher is probably not working normally.`;
+  };
+  const dispatcherSeen = () => [...jobs.values()].some((o) => o.status === 'claimed' && o.last_heartbeat && secondsSince(o.last_heartbeat) <= HEARTBEAT_FRESH);
+  const sentence = (text) => `${text[0].toUpperCase()}${text.slice(1)}.`;
+  const waitText = (j, edges) => {
+    if (j.terminal) return 'Nothing: this job has ended.';
+    const held = (j.depends_on || []).filter((d) => {
+      const status = statusOf(d.id, edges);
+      return status && !(d.kind === 'hard' ? ['resolved'] : ['resolved', 'dropped', 'aborted', 'radioactive']).includes(status);
+    }).map((d) => `#${d.id} (${statusLabel(d.id, edges)})`);
+    const dependency = held.length > 3 ? `${held.length} jobs it depends on` : held.length ? `job ${held.join(', ')}` : 'a job it depends on';
+    if (!detailsLoaded.has(j.id)) return connectionError ? null : 'Loading…';
+    if (!j.wait) {
+      if (j.status === 'blocked') return sentence(dependency);
+      return j.status === 'deferred' ? 'The exact waiting reason is not available in this view.' : null;
+    }
+    if (j.wait.state === 'none') return 'No wait recorded in the queue. GPU waits are not covered.';
+    if (j.wait.state !== 'waiting') return 'Unknown: a wait record could not be read.';
+    const others = j.wait.kinds.filter((k) => k !== 'timer');
+    const what = others.map((k) => k === 'dependency' ? dependency : WAIT_LABEL[k] || 'something this page cannot name').join(', ') || 'a timer';
+    return [
+      sentence(what),
+      j.wait.since ? `Waiting since ${fmtAge(j.wait.since)}.` : null,
+      others.length && j.wait.kinds.includes('timer') ? 'A timer also wakes it.' : null,
+      !connectionError && !dispatcherSeen() && others.some((k) => k === 'ram' || k === 'admission') ? 'This is as last recorded; the dispatcher was not seen recently.' : null,
+    ].filter(Boolean).join(' ');
+  };
+  const gpuText = (j) => {
+    if (j.status !== 'claimed' || !detailsLoaded.has(j.id)) return null;
+    const newest = [
+      ...(j.instructs || []).map((i) => ({ text: i.preview, at: i.created_at })),
+      ...(j.log || []).filter((e) => e.kind === 'message').map((e) => ({ text: e.content, at: e.created_at })),
+    ].map((n) => ({ at: n.at, said: GPU_NOTICE.exec(n.text || '')?.[1] }))
+      .filter((n) => n.said && n.at >= (j.claimed_at || 0)).sort((a, b) => a.at - b.at).pop();
+    if (!newest) return null;
+    const age = fmtAge(newest.at);
+    if (newest.said === 'admitted to') return `The last reported GPU wait ended ${age}.`;
+    return connectionError || secondsSince(newest.at) < GPU_NOTICE_REPEATS
+      ? `A GPU wait was reported ${age}. Whether it continues is unknown.`
+      : `The last GPU wait notice was ${age} and is no longer repeated: the wait is over, or its reporter is down.`;
+  };
+  const neighbours = (j, edges) => {
+    const related = (relation) => edges.filter((e) => e.relation === relation).map((e) => e.id);
+    const loaded = [...jobs.values()];
+    const groups = [
+      ['Parent', j.enqueued_by?.kind === 'worker' ? [j.enqueued_by.job] : []],
+      ['Depends on', depsOf(j)],
+      [edges ? 'Dependents' : 'Dependents in this view', edges ? related('dependent') : dependentsOf(j.id)],
+      [edges ? 'Children' : 'Children in this view', edges ? related('child')
+        : loaded.filter((c) => c.enqueued_by?.kind === 'worker' && c.enqueued_by.job === j.id).map((c) => c.id)],
+    ].filter(([, ids]) => ids.length);
+    if (!groups.length) return null;
+    const box = el('div', { className: 'job-neighbours' }, groups.map(([label, ids]) => el('div', { className: 'links' }, [
+      el('span', { className: 'label', textContent: label }),
+      ...ids.map((id) => {
+        const link = depLink(id);
+        link.append(` · ${statusLabel(id, edges)}`);
+        return link;
+      }),
+    ])));
+    if (edges && j.edges_truncated) box.append(el('p', { className: 'label', textContent: `Only ${edges.length} related jobs are listed.` }));
+    box.dataset.scroll = 'neighbours';
+    return box;
   };
   const renderLogContent = (e) => {
     if (e.kind === 'image' && /^data:image\//i.test(e.content || '')) {
@@ -338,6 +422,7 @@ async function mountOperations(conn, root) {
       return d;
     };
     const back = el('button', { className: 'primary', textContent: '‹ Queue', onclick: close });
+    const pending = connectionError ? 'Full details were not loaded before the connection ended.' : 'Loading full details…';
     const logs = Array.isArray(j.log) ? j.log : [];
     const latest = [...logs].reverse().find(e => !['message', 'image', 'svg'].includes(e.kind) && e.content);
     const request = needs.find(n => n.ids.includes(j.id));
@@ -345,39 +430,34 @@ async function mountOperations(conn, root) {
     overview.append(el('p', { className: 'state', style: `color:${STATE_COLOR[j.status] || '#e6e6e6'}`, textContent: STATE_LABEL[j.status] || j.status }));
     overview.append(el('p', { className: 'job-time', textContent: [
       j.claimed_at && `Latest run ${fmtAge(j.claimed_at)}`,
-      j.last_heartbeat && !j.terminal && `Heartbeat ${fmtAge(j.last_heartbeat)}`,
       j.resolved_at && `Finished ${fmtAge(j.resolved_at)}`,
     ].filter(Boolean).join(' · ') }));
+    const note = (text) => { if (text) overview.append(el('p', { textContent: text })); };
+    note(workerText(j));
     const brief = (label, text) => overview.append(el('div', {}, [
       el('div', { className: 'label', textContent: label }),
       el('p', { className: 'brief', textContent: preview(text) }),
     ]));
     brief('Task', j.prompt?.trim().split(/\r?\n/)[0].replace(/^#+\s*/, '') || j.completion || j.type || 'No task recorded');
+    const edges = detailsLoaded.has(j.id) && Array.isArray(j.edges) ? j.edges : null;
+    const waiting = waitText(j, edges);
+    if (waiting) brief(connectionError ? 'Waiting on, before the connection ended' : 'Waiting on', waiting);
+    note(gpuText(j));
+    const related = neighbours(j, edges);
+    if (related) overview.append(related);
     if (request) brief(`Needs you · ${request.age}`, request.ask);
-    else if (['blocked', 'deferred'].includes(j.status)) {
-      const hard = (j.depends_on || []).filter(d => d.kind === 'hard').map(d => d.id);
-      brief('Waiting on', j.status === 'blocked' && hard.length
-        ? `Dependency jobs: ${hard.map(id => '#' + id).join(', ')}`
-        : 'The exact waiting reason is not available in this view.');
-    }
     if (j.verdict) brief('Acceptance check', j.verdict);
-    brief(j.terminal ? 'Outcome' : 'Last report', j.result || (!detailsLoaded.has(j.id) ? 'Loading full details…' : j.terminal ? 'No result recorded.' : 'No result reported yet.'));
+    brief(j.terminal ? 'Outcome' : 'Last report', j.result || (!detailsLoaded.has(j.id) ? pending : j.terminal ? 'No result recorded.' : 'No result reported yet.'));
     if (latest) brief(`Latest update · ${fmtAge(latest.created_at)}`, latest.content);
     else if (!j.terminal && detailsLoaded.has(j.id)) brief('Latest update', 'No progress update recorded.');
-    const relations = el('dl');
-    if (j.enqueued_by?.kind === 'worker') linkRow(relations, 'Parent job', [j.enqueued_by.job]);
-    linkRow(relations, 'Depends on', depsOf(j));
-    linkRow(relations, 'Dependent jobs', dependentsOf(j.id));
-    const children = [...jobs.values()].filter(c => c.enqueued_by?.kind === 'worker' && c.enqueued_by.job === j.id).map(c => c.id);
-    linkRow(relations, 'Child jobs in this view', children);
     const dl = el('dl');
     for (const [label, value] of [['Type', j.type], ['Priority', j.priority], ['Model', j.model], ['Goal', j.completion], ['Remediation', j.remediation], ['Fix', j.remediation_fix], ['Requeue', j.remediation_requeue], ['Remediated by', j.remediated_by], ['Origin', j.fork_source || 'fresh'], ['Enqueued by', j.enqueued_by?.kind || 'unknown'], ['Tokens', j.tokens_spent?.toLocaleString()], ['Claimed by', j.claimed_by], ['Session', j.session_id]]) row(dl, label, value);
     for (const [label, key] of [['Created', 'created_at'], ['Claimed', 'claimed_at'], ['Heartbeat', 'last_heartbeat'], ['Resolved', 'resolved_at']]) {
       if (j[key]) row(dl, label, `${fmtAbs(j[key])} (${fmtAge(j[key])})`);
     }
-    const sections = [el('div', { className: 'bar' }, [back, el('h2', { textContent: `Job #${j.id}` })]), overview, relations];
+    const sections = [el('div', { className: 'bar' }, [back, el('h2', { textContent: `Job #${j.id}` })]), overview];
     if (connectionError || watchError) sections.push(el('p', { className: 'connection-note', textContent: connectionError || watchError }));
-    if (!detailsLoaded.has(j.id)) sections.push(el('p', { role: 'status', textContent: 'Loading full details…' }));
+    if (!detailsLoaded.has(j.id)) sections.push(el('p', { role: 'status', textContent: pending }));
     if (j.result) sections.push(section('Full result', el('p', { className: 'log-text', textContent: j.result })));
     if (latest || logs.length) sections.push(section(`Activity (${logs.length})`, el('div', { className: 'log-list' }, [...logs].reverse().map(renderLogEntry)), 'activity'));
     if ('prompt' in j) sections.push(section('Task details', el('p', { className: 'log-text', textContent: j.prompt || 'No task text recorded.' })));
@@ -482,7 +562,7 @@ async function mountOperations(conn, root) {
       bar.style.display = list.style.display = 'none';
       detail.style.display = '';
       const j = jobs.get(openId);
-      const sig = JSON.stringify([j, detailsLoaded.has(j.id), needs, connectionError, watchError, Math.floor(Date.now() / 30000), [...jobs.values()].map(c => [c.id, c.depends_on, c.enqueued_by])]);
+      const sig = JSON.stringify([j, detailsLoaded.has(j.id), needs, connectionError, watchError, Math.floor(Date.now() / 30000), dispatcherSeen(), [...jobs.values()].map(c => [c.id, c.status, c.depends_on, c.enqueued_by])]);
       const typing = detail.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA';
       if (sig !== lastDetailSig && !typing && !ctlBusy) {
         const showing = lastDetailSig != null && shownJob === j.id;

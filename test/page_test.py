@@ -197,10 +197,10 @@ def test_shipped_bundle_mounts(page: Page, base: str) -> None:
 
 def test_dependencies_link_both_ways(page: Page, base: str) -> None:
     save_token(page, base)
-    for job, other in ((2, 1), (1, 2)):
+    for job, other, state in ((2, 1, "Queued"), (1, 2, "Blocked")):
         page.goto(base + f"?{job}#/job/{job}")
         page.locator(".dep-link", has_text=f"#{other}").wait_for(timeout=5000)
-        assert page.locator(".dep-link").all_text_contents() == [f"#{other}"]
+        assert page.locator(".dep-link").all_text_contents() == [f"#{other} · {state}"]
 
 
 def test_navigation_keeps_token_and_route(page: Page, base: str) -> None:
@@ -247,7 +247,7 @@ def test_old_shell_cache_is_erased(page: Page, base: str) -> None:
 
 OPERATIONS_WASM_JS = r"""
 const enc = new TextEncoder(), dec = new TextDecoder();
-let frames = [], waiter;
+let frames = [], waiter, reject;
 const rows = [
   {id: 1, status: 'claimed', type: 'build', completion: 'The bundle builds.', created_at: 100, claimed_at: 200},
   {id: 2, status: 'blocked', type: 'check', depends_on: [{id: 1, kind: 'hard'}]},
@@ -266,14 +266,15 @@ export async function send(bytesIn) {
   globalThis.emit({panels:[panel]});
   return bytes({jobs:rows});
 }
-export function recv() { return frames.length ? Promise.resolve(frames.shift()) : new Promise(resolve => {waiter = resolve;}); }
+export function recv() { return frames.length ? Promise.resolve(frames.shift()) : new Promise((resolve, no) => {waiter = resolve; reject = no;}); }
+globalThis.fail = () => reject(new Error('closed'));
 export async function send_only(input) {
   const req = JSON.parse(dec.decode(input));
   if (req.op === 'history_range') {
     globalThis.emit({history:{range:{start:req.start,end:req.end},rows:[{id:1,claimed:req.end-60,ended:req.end-30,enqueued:req.end-90,class:'build',verdict:'accepted',end_kind:'resolved'}],truncated:false}});
     return;
   }
-  if (req.op === 'watch' && req.job_id) {
+  if (req.op === 'watch' && req.job_id && !globalThis.silent) {
     const row = rows.find(j => j.id === req.job_id);
     if (row) globalThis.emit({job_detail:{...row,prompt:'Prepare sample bundle',result:null,log:[{kind:'text',content:'Build passes; packaging next.',created_at:300}]}});
   }
@@ -307,6 +308,145 @@ def test_operations_routes_and_summary(page: Page, base: str) -> None:
     assert 'Waiting for job details' in page.locator('.jobs-detail').inner_text()
     page.go_back()
     page.locator('.jobs-detail h2', has_text='Job #2').wait_for(timeout=1000)
+
+
+def test_wait_and_neighbours(page: Page, base: str) -> None:
+    now = 1_000_000
+    page.add_init_script(f'Date.now = () => {now * 1000}')
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.goto(base + '?wait#/job/2')
+    overview = page.locator('.job-overview')
+    overview.wait_for()
+
+    def shows(detail: dict[str, object], *texts: str) -> str:
+        page.evaluate('d => emit({job_detail: d})', {'id': 2, 'prompt': 'Check it', 'log': [], **detail})
+        for text in texts:
+            overview.get_by_text(text).first.wait_for(timeout=3000)
+        return overview.inner_text()
+
+    def waiting(*kinds: str, since: int | None = now - 7200) -> dict[str, object]:
+        return {'status': 'deferred', 'edges': [], 'edges_truncated': False, 'wait': {'state': 'waiting', 'kinds': list(kinds), 'since': since}}
+
+    unavailable = 'The exact waiting reason is not available in this view.'
+    shows({'status': 'deferred'}, unavailable)
+    shows({'status': 'blocked', 'depends_on': [{'id': 1, 'kind': 'hard'}, {'id': 7, 'kind': 'hard'}]}, 'Job #1 (Running).')
+    assert page.locator('.job-neighbours a').all_text_contents() == ['#1 build · Running', '#7 · Ended']
+    shows({'status': 'blocked', 'depends_on': [{'id': 7, 'kind': 'hard'}]}, 'A job it depends on.')
+    edges = [{'id': n, 'relation': 'depends_on_hard', 'status': 'dropped'} for n in (5, 6, 7, 8)]
+    for count, text in ((3, 'Job #5 (Dropped), #6 (Dropped), #7 (Dropped).'), (4, '4 jobs it depends on.')):
+        depends = [{'id': e['id'], 'kind': 'hard'} for e in edges[:count]] + [{'id': 9, 'kind': 'soft'}]
+        shows({**waiting('dependency', since=None), 'status': 'blocked', 'depends_on': depends, 'edges': edges[:count]}, text)
+        assert page.locator('.brief').nth(1).inner_text() == text
+
+    shows(waiting('person', 'timer'), 'A person. Waiting since 2h ago. A timer also wakes it.')
+    assert page.locator('.brief').nth(1).inner_text() == 'A person. Waiting since 2h ago. A timer also wakes it.'
+    shows(waiting('timer'), 'A timer. Waiting since 2h ago.')
+    shows(waiting('device', 'event', since=None), 'A shared device, an event.')
+    shows(waiting('exclusive_lock'), 'An exclusive run by another job. Waiting since 2h ago.')
+    shows(waiting('later_kind'), 'Something this page cannot name. Waiting since 2h ago.')
+    lagging = 'This is as last recorded; the dispatcher was not seen recently.'
+    shows(waiting('ram', 'admission'), 'Free memory, a worker slot or disk space. Waiting since 2h ago. ' + lagging)
+    page.evaluate('at => emit({job_delta: {id: 1, status: "claimed", last_heartbeat: at}})', now - 10)
+    overview.get_by_text(lagging).wait_for(state='detached', timeout=3000)
+    shows({'status': 'queued', 'wait': {'state': 'none'}}, 'No wait recorded in the queue. GPU waits are not covered.')
+    shows({'status': 'queued', 'wait': {'state': 'unknown'}}, 'Unknown: a wait record could not be read.')
+    shows({'status': 'resolved', 'terminal': True, 'wait': {'state': 'none'}}, 'Nothing: this job has ended.')
+
+    shows({
+        'status': 'blocked', 'enqueued_by': {'kind': 'worker', 'job': 9},
+        'depends_on': [{'id': 1, 'kind': 'hard'}, {'id': 7, 'kind': 'hard'}, {'id': 8, 'kind': 'soft'}],
+        'wait': {'state': 'waiting', 'kinds': ['dependency'], 'since': now - 60},
+        'edges': [
+            {'id': 5, 'relation': 'dependent', 'status': 'blocked'}, {'id': 5, 'relation': 'child', 'status': 'blocked'},
+            {'id': 1, 'relation': 'depends_on_hard', 'status': 'claimed'}, {'id': 7, 'relation': 'depends_on_hard', 'status': 'resolved'},
+            {'id': 8, 'relation': 'depends_on_soft', 'status': 'dropped'}, {'id': 4, 'relation': 'child', 'status': 'resolved'},
+        ],
+        'edges_truncated': True,
+    }, 'Job #1 (Running). Waiting since 1m ago.', 'Only 6 related jobs are listed.')
+    assert [g.split('\n') for g in page.locator('.job-neighbours .links').all_inner_texts()] == [
+        ['Parent', '#9 · Ended'],
+        ['Depends on', '#1 build · Running', '#7 · Finished', '#8 · Dropped'],
+        ['Dependents', '#5 · Blocked'],
+        ['Children', '#5 · Blocked', '#4 · Finished'],
+    ]
+    page.locator('.job-neighbours a[href="#/job/1"]').click()
+    page.locator('.jobs-detail h2', has_text='Job #1').wait_for()
+
+    page.evaluate("location.hash = '#/job/2'")
+    page.locator('.jobs-detail h2', has_text='Job #2').wait_for()
+
+    def running(heartbeat: int, *notices: tuple[str, int], claimed_at: int = now - 7200) -> dict[str, object]:
+        return {
+            'status': 'claimed', 'claimed_at': claimed_at, 'last_heartbeat': now - heartbeat, 'wait': {'state': 'none'},
+            'instructs': [{'marker': 'Inbox', 'state': 'DELIVERED', 'preview': f'[gate] job 2 {said}', 'created_at': now - age} for said, age in notices],
+        }
+
+    shows(running(45), 'Worker process seen running 45s ago. This shows a process, not progress.')
+    shows(running(46), 'Worker process not seen recently (last 46s ago); the dispatcher may be slow or restarting.')
+    shows(running(300), 'Worker process not seen recently (last 5m ago)')
+    shows(running(301), 'Worker process not verified: last seen 5m ago. The dispatcher is probably not working normally.')
+    shows({'status': 'verifying', 'last_heartbeat': now - 900}, 'The worker has exited; its result is being checked.')
+
+    kept, ended = 'is kept off the GPU: busy', 'admitted to the GPU after waiting 9 s'
+    no_wait = 'No wait recorded in the queue. GPU waits are not covered.'
+    shows(running(1, (kept, 120)), no_wait, 'A GPU wait was reported 2m ago. Whether it continues is unknown.')
+    shows(running(1, (kept, 400)), no_wait, 'The last GPU wait notice was 6m ago and is no longer repeated: the wait is over, or its reporter is down.')
+    shows(running(1, (kept, 120), (ended, 60)), no_wait, 'The last reported GPU wait ended 1m ago.')
+    shows(running(1, (kept, 359)), 'A GPU wait was reported 5m ago.')
+    shows(running(1, (kept, 360)), 'The last GPU wait notice was 6m ago')
+    earlier = {'kind': 'message', 'content': f'📨 gate → worker (pull-only): job 2 {ended}', 'created_at': now - 90}
+    shows({**running(1, (kept, 60)), 'log': [earlier]}, 'A GPU wait was reported 1m ago.')
+    logged = {**running(1), 'log': [{'kind': 'message', 'content': "📨 gate → worker (pull-only): job 2's pid 31 waits to open the GPU driver: busy", 'created_at': now - 60}]}
+    shows(logged, 'A GPU wait was reported 1m ago. Whether it continues is unknown.')
+    text = shows({**running(2, (kept, 120), claimed_at=now - 60), 'log': [{'kind': 'text', 'content': '[gate] job 2 is kept off the GPU: busy', 'created_at': now - 30}]}, 'seen running 2s ago')
+    assert 'GPU wait' not in text.replace(no_wait, ''), text
+
+
+def test_a_reopened_job_hides_its_old_wait(page: Page, base: str) -> None:
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.goto(base + '?reopened#/job/3')
+    page.locator('.job-overview').wait_for()
+    page.evaluate("emit({job_detail: {id: 3, status: 'deferred', wait: {state: 'waiting', kinds: ['person'], since: null}}})")
+    page.get_by_text('A person.', exact=True).wait_for()
+    page.evaluate("location.hash = '#/queue'")
+    page.locator('.jobs-card').first.wait_for()
+    text = page.evaluate("""async () => {
+        globalThis.silent = true;
+        location.hash = '#/job/3';
+        return new Promise(r => addEventListener('hashchange',
+            () => r(document.querySelector('.job-overview').innerText), { once: true }));
+    }""")
+    assert 'A person.' not in text and 'Loading…' in text, text
+
+
+def test_an_ended_connection_claims_nothing_new(page: Page, base: str) -> None:
+    page.add_init_script('globalThis.clock = 1000000; Date.now = () => clock * 1000')
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.goto(base + '?ended#/job/3')
+    page.locator('.job-overview').wait_for()
+    page.evaluate("""emit({job_detail: {id: 3, status: 'claimed', claimed_at: 999000, last_heartbeat: 999990,
+        wait: {state: 'waiting', kinds: ['ram'], since: null}, edges: [{id: 7, relation: 'child', status: 'resolved'}],
+        instructs: [{preview: '[gate] job 3 is kept off the GPU: busy', created_at: 999940}]}})""")
+    page.get_by_text('Free memory.').wait_for()
+    page.evaluate('fail()')
+    page.get_by_text('Waiting on, before the connection ended').wait_for()
+    page.evaluate("clock += 900; dispatchEvent(new HashChangeEvent('hashchange'))")
+    page.get_by_text('Worker process last seen 15m ago.').wait_for()
+    text = page.locator('.job-overview').inner_text()
+    assert '#7 · Finished' in text and 'A GPU wait was reported 16m ago. Whether it continues is unknown.' in text, text
+    for claim in ('Loading', 'dispatcher', 'no longer repeated'):
+        assert claim not in text, text
+    page.evaluate("location.hash = '#/queue'")
+    page.locator('.jobs-card').first.wait_for()
+    page.evaluate("location.hash = '#/job/3'")
+    page.locator('.job-overview').wait_for()
+    text = page.locator('.job-overview').inner_text()
+    assert 'Full details were not loaded before the connection ended.' in text, text
+    for claim in ('Loading', 'Waiting on', 'GPU wait'):
+        assert claim not in text, text
 
 
 def test_needs_and_stream_updates(page: Page, base: str) -> None:
@@ -365,6 +505,9 @@ def test_history_job_links(page: Page, base: str) -> None:
 
 TESTS: list[tuple[Callable[[Page, str], None], bool]] = [
     (test_operations_routes_and_summary, False),
+    (test_wait_and_neighbours, False),
+    (test_a_reopened_job_hides_its_old_wait, False),
+    (test_an_ended_connection_claims_nothing_new, False),
     (test_needs_and_stream_updates, False),
     (test_history_job_links, False),
     (test_pasted_token_survives_reload, False),
@@ -394,7 +537,7 @@ def main() -> None:
                 "**/botq_dash_wasm.js",
                 lambda route: route.fulfill(content_type="text/javascript", body=STUB_WASM_JS),
             )
-            if test not in (test_shipped_bundle_mounts, test_dependencies_link_both_ways, test_operations_routes_and_summary, test_needs_and_stream_updates, test_history_job_links):
+            if test not in (test_shipped_bundle_mounts, test_dependencies_link_both_ways, test_operations_routes_and_summary, test_wait_and_neighbours, test_a_reopened_job_hides_its_old_wait, test_an_ended_connection_claims_nothing_new, test_needs_and_stream_updates, test_history_job_links):
                 context.route(
                     "**/ui/bundle.js",
                     lambda route: route.fulfill(content_type="text/javascript", body=STUB_UI),
@@ -405,7 +548,7 @@ def main() -> None:
                 print(f"ok   {test.__name__}")
             except Exception as e:
                 failed += 1
-                print(f"FAIL {test.__name__}: {e}")
+                print(f"FAIL {test.__name__}: {e!r}")
             context.close()
         browser.close()
     server.shutdown()
