@@ -1,7 +1,12 @@
 
 const STATE_ORDER = {
-  queued: 0, blocked: 1, deferred: 2, claimed: 3,
-  verifying: 4, resolved: 5, dropped: 6,
+  claimed: 0, verifying: 1, blocked: 2, deferred: 3, queued: 4,
+  dropped: 5, resolved: 6, aborted: 7, radioactive: 8,
+};
+const STATE_LABEL = { claimed: 'Running', verifying: 'Checking result', blocked: 'Blocked', deferred: 'Waiting', queued: 'Queued', resolved: 'Finished', dropped: 'Dropped', aborted: 'Aborted', radioactive: 'Stopped' };
+const preview = (text) => {
+  const compact = String(text || '').trim().replace(/\s+/g, ' ');
+  return compact.length > 280 ? compact.slice(0, 280).replace(/\s+\S*$/, '') + '…' : compact;
 };
 const STATE_COLOR = {
   queued: '#9a9a9a', blocked: '#b07cc6', deferred: '#c9a227', claimed: '#4a90d9',
@@ -10,7 +15,7 @@ const STATE_COLOR = {
 
 const fmtAge = (epoch) => {
   if (!epoch) return '';
-  const age = Date.now() / 1000 - epoch;
+  const age = Math.max(0, Date.now() / 1000 - epoch);
   if (age < 60) return `${Math.floor(age)}s ago`;
   if (age < 3600) return `${Math.floor(age / 60)}m ago`;
   if (age < 86400) return `${Math.floor(age / 3600)}h ago`;
@@ -58,7 +63,7 @@ const STYLE = `
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
   .jobs-card .side { text-align:right; white-space:nowrap; font-size:12px; color:#8a8a8a; flex:0 0 auto; }
   .st { font-weight:600; }
-  .pri-beef { color:#d98c4a; } .pri-quick { color:#8a8a8a; } .mono-dim { color:#8a8a8a; }
+  .mono-dim { color:#8a8a8a; }
   .verdict-rejected { color:#e0584e; } .verdict-accepted { color:#5ec27a; }
 
   .jobs-detail { position:fixed; inset:0; background:#0b0b0c; overflow:auto;
@@ -69,18 +74,13 @@ const STYLE = `
   .jobs-detail dl { display:grid; grid-template-columns:max-content 1fr; gap:7px 14px; margin:0; max-width:820px; }
   .jobs-detail dt { color:#8a8a8a; }
   .jobs-detail dd { margin:0; color:#e6e6e6; word-break:break-word; white-space:pre-wrap; }
-  .jobs-detail dd.block { background:#141416; border:1px solid #1f1f23; border-radius:6px; padding:8px;
-    max-height:46vh; overflow:auto; }
-  .jobs-detail dd.block summary { cursor:pointer; color:#9a9a9a; white-space:normal; }
   .jobs-detail .links { display:flex; flex-wrap:wrap; gap:6px; }
   .dep-link { cursor:pointer; border:1px solid #2a2a2e; border-radius:6px; padding:7px 11px;
     display:inline-flex; align-items:center; min-height:36px;
     color:#7db3e6; background:#141416; font-size:13px; }
   .dep-link:hover { background:#1a1a1e; }
-  .dep-missing { color:#8a8a8a; border-style:dashed; }
   .jobs-detail button.primary { min-height:40px; }
 
-  .log-head { color:#8a8a8a; font-weight:600; margin:18px 0 8px; }
   .log-list { display:flex; flex-direction:column; gap:8px; max-width:820px; }
   .log-entry { background:#141416; border:1px solid #1f1f23; border-radius:6px; padding:8px 10px; }
   .log-meta { display:flex; gap:8px; align-items:center; color:#8a8a8a; font-size:11px; margin-bottom:4px; }
@@ -88,10 +88,8 @@ const STYLE = `
   .log-text { white-space:pre-wrap; word-break:break-word; color:#cfcfcf; margin:0; }
   .log-img { max-width:100%; height:auto; border-radius:4px; background:#fff; }
 
-  .msg-entry { border-left:3px solid #7db3e6; }
   .inbox-undrained { color:#e0584e; font-weight:600; }
 
-  .ctl-head { color:#8a8a8a; font-weight:600; margin:18px 0 8px; }
   .ctl-box { display:flex; flex-direction:column; gap:7px; max-width:820px; margin-bottom:14px; }
   .ctl-box .label { color:#9a9a9a; font-size:12px; }
   .ctl-box textarea { width:100%; min-height:56px; resize:vertical; background:#141416; color:#e6e6e6;
@@ -108,12 +106,27 @@ const STYLE = `
   .panel-box { border:1px solid #1f1f23; border-radius:8px; background:#0e0e10; overflow:hidden; }
   .panel-head { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; padding:8px 10px;
     background:#141416; border-bottom:1px solid #1f1f23; }
-  .panel-name { font-weight:600; }
-  .panel-meta { color:#8a8a8a; font-size:11px; }
-  .panel-badge { color:#e0584e; font-size:11px; margin-left:auto; max-width:60vw;
-    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .panel-frame { width:100%; border:0; height:160px; background:#0b0b0c; display:block; }
   .panel-err { color:#e0584e; padding:10px; white-space:pre-wrap; word-break:break-word; }
+  a.jobs-card { color:inherit; text-decoration:none; }
+  a.dep-link { text-decoration:none; }
+  :is(a,button,input,select,summary,textarea):focus-visible { outline:2px solid #7db3e6; outline-offset:3px; }
+  .job-overview { max-width:820px; display:grid; gap:10px; margin-bottom:16px; }
+  .job-overview p { margin:0; overflow-wrap:anywhere; }
+  .job-overview .state { font-size:18px; font-weight:650; }
+  .job-overview .label, .job-time { color:#aaa; font-size:12px; }
+  .job-section { max-width:820px; margin:10px 0; border-top:1px solid #34343a; padding-top:8px; }
+  summary { cursor:pointer; padding:8px 0; }
+  .jobs-group { font-size:14px; margin:12px 0 0; }
+  .needs-groups { padding:0 10px 8px; }
+  .needs-groups summary { min-height:44px; }
+  .need { border-top:1px solid #34343a; }
+  .need summary { display:flex; gap:10px; align-items:baseline; }
+  .need-ask { flex:1; min-width:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .need-age { white-space:nowrap; color:#e5c16a; font-size:12px; }
+  .need p { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .panel-box > summary { padding:8px 10px; }
+  .connection-note { color:#e5c16a; }
   @media (max-width:540px) {
     .jobs-detail dl { grid-template-columns:1fr; gap:1px 0; }
     .jobs-detail dt { margin-top:9px; }
@@ -123,33 +136,43 @@ const STYLE = `
 async function mountOperations(conn, root) {
   root.append(el('style', { textContent: STYLE }));
   const jobs = new Map();
+  const detailsLoaded = new Set();
   const panels = new Map();
   let text = '';
   const stateSel = new Set();
   let typeSel = '';
-  let openId = null;
+  const hashJobId = () => {
+    const m = /^#\/job\/(\d+)$/.exec(location.hash);
+    return m ? Number(m[1]) : null;
+  };
+  let openId = hashJobId();
+  let subscribed = false;
+  let connectionError = '';
+  let watchError = '';
+  let needs = [];
   let lastDetailSig = null;
   let shownJob = null;
   const ctlDraft = { send_triage: '', instruct: '' };
   let ctlBusy = false;
   const search = el('input', {
-    id: 'jobs-search', type: 'search', placeholder: 'filter id / type / completion…',
+    id: 'jobs-search', type: 'search', placeholder: 'Search job ID / goal / type…', ariaLabel: 'Search jobs',
     autocomplete: 'off', spellcheck: false,
   });
   search.addEventListener('input', () => { text = search.value.trim().toLowerCase(); render(); });
 
-  const typeFx = el('select', { id: 'jobs-type' });
+  const typeFx = el('select', { id: 'jobs-type', ariaLabel: 'Job type' });
   typeFx.addEventListener('change', () => { typeSel = typeFx.value; render(); });
 
   const chips = el('div', { className: 'jobs-chip-row', style: 'display:flex;flex-wrap:wrap;gap:6px;' });
   const count = el('span', { id: 'jobs-count' });
   const bar = el('div', { id: 'jobs-bar' }, [search, typeFx, chips, count]);
+  const needsRegion = el('div', { className: 'jobs-panels' });
   const panelsRegion = el('div', { className: 'jobs-panels', style: 'display:none' });
 
   const list = el('div', { className: 'jobs-list' });
   const detail = el('div', { className: 'jobs-detail', style: 'display:none' });
   detail.dataset.scroll = 'detail';
-  root.append(panelsRegion, bar, list, detail);
+  root.append(bar, needsRegion, list, panelsRegion, detail);
   const matches = (j) => {
     if (stateSel.size && !stateSel.has(j.status)) return false;
     if (typeSel && j.type !== typeSel) return false;
@@ -168,60 +191,27 @@ async function mountOperations(conn, root) {
   const watch = (id) => {
     if (id === watching) return;
     watching = id;
-    conn.send({ op: 'watch', job_id: id }).catch(() => {});
+    conn.send({ op: 'watch', job_id: id }).catch(() => { watchError = 'Could not load job details. Reconnect to retry.'; render(); });
   };
-  const open = (id) => {
-    if (openId == null) history.pushState({ botqJob: id }, '');
-    else history.replaceState({ botqJob: id }, '');
-    pendingDeepLink = null;
-    openId = id; watch(id); render();
-  };
-  const close = () => {
-    pendingDeepLink = null;
-    if (openId != null && history.state && history.state.botqJob != null) history.back();
-    else { openId = null; watch(null); render(); }
-  };
-  window.addEventListener('popstate', (e) => {
-    const id = e.state && e.state.botqJob;
-    openId = (id != null && jobs.has(id)) ? id : null;
-    pendingDeepLink = (id != null && openId == null) ? id : null;
-    watch(id ?? null);
+  const close = () => { location.hash = '#/queue'; };
+  window.addEventListener('hashchange', () => {
+    openId = hashJobId();
+    watchError = '';
+    watch(openId);
     render();
   });
-  const hashJobId = () => {
-    const m = /^#\/job\/(\d+)$/.exec(location.hash);
-    return m ? Number(m[1]) : null;
-  };
-  let pendingDeepLink = hashJobId();
-  let subscribed = false;
-  const applyDeepLink = () => {
-    if (pendingDeepLink == null) return;
-    if (jobs.has(pendingDeepLink)) { open(pendingDeepLink); pendingDeepLink = null; }
-    else if (subscribed) watch(pendingDeepLink);
-  };
-  window.addEventListener('hashchange', () => { pendingDeepLink = hashJobId(); applyDeepLink(); });
-  const depLink = (id) => {
-    if (!jobs.has(id)) {
-      const p = el('span', { className: 'dep-link dep-missing', textContent: `#${id}` });
-      p.addEventListener('click', () => { pendingDeepLink = id; applyDeepLink(); });
-      return p;
-    }
-    const j = jobs.get(id);
-    const p = el('span', {
-      className: 'dep-link', textContent: `#${id} ${j.type || ''}`.trim(),
-      title: j.completion || '',
-    });
-    p.addEventListener('click', () => open(id));
-    return p;
-  };
+  const depLink = (id) => el('a', {
+    className: 'dep-link', href: `#/job/${id}`,
+    textContent: `#${id} ${jobs.get(id)?.type || ''}`.trim(),
+  });
   const renderChips = () => {
     const counts = {};
     for (const j of jobs.values()) if (!j.terminal) counts[j.status] = (counts[j.status] || 0) + 1;
     chips.replaceChildren();
     for (const s of Object.keys(STATE_ORDER)) {
       if (!counts[s]) continue;
-      const c = el('span', { className: 'jobs-chip' + (stateSel.has(s) ? ' active' : '') }, [
-        stateDot(s), ` ${s}`, el('span', { className: 'ct', textContent: String(counts[s]) }),
+      const c = el('button', { type: 'button', ariaPressed: String(stateSel.has(s)), className: 'jobs-chip' + (stateSel.has(s) ? ' active' : '') }, [
+        stateDot(s), ` ${STATE_LABEL[s] || s}`, el('span', { className: 'ct', textContent: String(counts[s]) }),
       ]);
       c.addEventListener('click', () => {
         if (stateSel.has(s)) stateSel.delete(s); else stateSel.add(s);
@@ -244,46 +234,41 @@ async function mountOperations(conn, root) {
       const sa = STATE_ORDER[a.status] ?? 9, sb = STATE_ORDER[b.status] ?? 9;
       return sa !== sb ? sa - sb : b.id - a.id;
     });
-    count.textContent = `${rows.length}/${jobs.size}`;
+    count.textContent = `${rows.length} active jobs`;
     list.replaceChildren();
-    if (!rows.length) { list.append(el('div', { className: 'jobs-empty', textContent: jobs.size ? 'no jobs match the filter' : 'waiting for jobs…' })); return; }
+    if (!rows.length) { list.append(el('div', { className: 'jobs-empty', textContent: subscribed ? (text || typeSel || stateSel.size ? 'No jobs match. Clear the filters to see all work.' : 'No active jobs. Open History for finished work.') : 'Loading jobs…' })); return; }
+    let group = null;
     for (const j of rows) {
+      if (j.status !== group) {
+        group = j.status;
+        list.append(el('h2', { className: 'jobs-group', textContent: STATE_LABEL[group] || group }));
+      }
       const verdictCls = typeof j.verdict === 'string' && j.verdict.startsWith('rejected') ? 'verdict-rejected'
         : j.verdict === 'accepted' ? 'verdict-accepted' : 'mono-dim';
-      const card = el('div', { className: 'jobs-card' }, [
+      const card = el('a', { className: 'jobs-card', href: `#/job/${j.id}` }, [
         el('div', { className: 'main' }, [
           el('div', { className: 'head' }, [
             el('span', { className: 'jid', textContent: `#${j.id}` }),
             el('span', { className: 'ty', textContent: j.type || '' }),
-            el('span', { className: 'st', style: `color:${STATE_COLOR[j.status] || '#e6e6e6'}`, textContent: j.status || '' }),
-            el('span', { className: j.priority === 'beef' ? 'pri-beef' : 'pri-quick', textContent: j.priority || '' }),
-            j.model
-              ? el('span', { style: 'color:#c792ea;font-weight:600;font-size:11px', textContent: j.model })
-              : null,
+            el('span', { className: 'st', style: `color:${STATE_COLOR[j.status] || '#e6e6e6'}`, textContent: STATE_LABEL[j.status] || j.status || '' }),
             j.remediation === 'unremediated'
               ? el('span', { style: 'color:#e0584e;font-weight:600;font-size:11px', textContent: '⚠ unremediated' })
               : null,
           ]),
-          j.completion ? el('div', { className: 'completion', textContent: j.completion }) : null,
+          j.completion ? el('div', { className: 'completion', textContent: `Goal: ${j.completion}` }) : null,
         ]),
         el('div', { className: 'side' }, [
+          el('div', { textContent: j.resolved_at ? 'Finished' : j.last_heartbeat ? 'Contact' : j.claimed_at ? 'Claimed' : 'Created' }),
           el('div', { textContent: fmtAge(lastTouch(j)) }),
           typeof j.verdict === 'string' ? el('div', { className: verdictCls, textContent: j.verdict.length > 22 ? j.verdict.slice(0, 21) + '…' : j.verdict }) : null,
         ]),
       ]);
-      card.addEventListener('click', () => open(j.id));
       list.append(card);
     }
   };
-  const block = (label, body) => {
-    const dd = el('dd', { className: 'block' }, body);
-    dd.dataset.scroll = label;
-    return dd;
-  };
-  const row = (dl, label, value, opts = {}) => {
+  const row = (dl, label, value) => {
     if (value == null || value === '') return;
-    dl.append(el('dt', { textContent: label }));
-    dl.append(opts.block ? block(label, String(value)) : el('dd', { textContent: String(value) }));
+    dl.append(el('dt', { textContent: label }), el('dd', { textContent: String(value) }));
   };
   const linkRow = (dl, label, ids) => {
     if (!ids || !ids.length) return;
@@ -307,12 +292,6 @@ async function mountOperations(conn, root) {
     ]),
     renderLogContent(e),
   ]);
-  const renderMsgEntry = (e) => el('div', { className: 'log-entry msg-entry' }, [
-    el('div', { className: 'log-meta' }, [
-      el('span', { textContent: fmtAge(e.created_at), title: fmtAbs(e.created_at) }),
-    ]),
-    el('p', { className: 'log-text', textContent: e.content || '' }),
-  ]);
   const renderInstruct = (i) => el('div', { className: 'log-entry' }, [
     el('div', { className: 'log-meta' }, [
       el('span', { textContent: i.marker }),
@@ -326,7 +305,7 @@ async function mountOperations(conn, root) {
     const status = el('span', { className: 'ctl-status' });
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
-    const ta = el('textarea', { placeholder, value: ctlDraft[op] || '', spellcheck: true });
+    const ta = el('textarea', { placeholder, ariaLabel: label, value: ctlDraft[op] || '', spellcheck: true });
     ta.addEventListener('input', () => { ctlDraft[op] = ta.value; });
     const btn = el('button', { textContent: buttonText });
     const submit = async () => {
@@ -350,79 +329,64 @@ async function mountOperations(conn, root) {
   };
 
   const renderDetail = (j) => {
-    const promptOpen = shownJob === j.id && !!detail.querySelector('dd.block details')?.open;
+    const expanded = shownJob === j.id
+      ? new Set([...detail.querySelectorAll('details[open]')].map(e => e.dataset.section)) : new Set();
     if (shownJob !== j.id) { ctlDraft.send_triage = ''; ctlDraft.instruct = ''; shownJob = j.id; }
-    const back = el('button', { className: 'primary', textContent: '‹ back' });
-    back.addEventListener('click', close);
-    const dl = el('dl');
-    row(dl, 'id', `#${j.id}`);
-    row(dl, 'type', j.type);
-    row(dl, 'priority', j.priority);
-    if (j.model) row(dl, 'model', j.model);
-    row(dl, 'status', j.status);
-    if (j.remediation === 'unremediated') {
-      row(dl, 'remediation', 'UNREMEDIATED');
-    } else if (j.remediation === 'remediated') {
-      const parts = [j.remediation_fix, j.remediation_requeue, j.remediated_by && `by ${j.remediated_by}`]
-        .filter(Boolean).join(' · ');
-      row(dl, 'remediation', `remediated${parts ? ' — ' + parts : ''}`);
-    }
-    row(dl, 'verdict', typeof j.verdict === 'string' ? j.verdict : '');
-    row(dl, 'completion', j.completion, { block: true });
-    if ('prompt' in j) {
-      const text = j.prompt || '(payload has no prompt)';
-      dl.append(el('dt', { textContent: 'prompt' }));
-      const body = text.length > 500
-        ? el('details', { open: promptOpen }, [
-            el('summary', { textContent: [...text.slice(0, 241)].slice(0, 120).join('').replace(/\s+/g, ' ') + '…' }),
-            el('div', { textContent: text }),
-          ])
-        : el('span', { textContent: text });
-      dl.append(block('prompt', body));
-    }
-    if ('fork_source' in j) row(dl, 'origin', j.fork_source ? `fork of ${j.fork_source}` : 'fresh');
-    if (j.enqueued_by && j.enqueued_by.kind === 'worker') linkRow(dl, 'enqueued by worker', [j.enqueued_by.job]);
-    else row(dl, 'enqueued by', j.enqueued_by ? j.enqueued_by.kind : 'unknown');
-    row(dl, 'result', j.result, { block: true });
-    row(dl, 'tokens', j.tokens_spent ? j.tokens_spent.toLocaleString() : '');
-    row(dl, 'claimed by', j.claimed_by);
-    row(dl, 'session', j.session_id);
-    linkRow(dl, 'depends on', depsOf(j));
-    linkRow(dl, 'dependents', dependentsOf(j.id));
-    for (const [label, key] of [['created', 'created_at'], ['claimed', 'claimed_at'], ['heartbeat', 'last_heartbeat'], ['resolved', 'resolved_at']]) {
-      if (j[key]) row(dl, label, `${fmtAbs(j[key])}  (${fmtAge(j[key])})`);
-    }
-    const sections = [
-      el('div', { className: 'bar' }, [back, el('h2', { textContent: `job #${j.id}` })]),
-      dl,
-    ];
+    const section = (title, content, id = title) => {
+      const d = el('details', { className: 'job-section', open: expanded.has(id) }, [el('summary', { textContent: title }), content]);
+      d.dataset.section = id;
+      return d;
+    };
+    const back = el('button', { className: 'primary', textContent: '‹ Queue', onclick: close });
     const logs = Array.isArray(j.log) ? j.log : [];
-    const msgs = logs.filter((e) => e.kind === 'message');
-    const rest = logs.filter((e) => e.kind !== 'message');
-    if (msgs.length) {
-      sections.push(el('div', { className: 'log-head', textContent: `messages (${msgs.length})` }));
-      sections.push(el('div', { className: 'log-list' }, msgs.map(renderMsgEntry)));
+    const latest = [...logs].reverse().find(e => !['message', 'image', 'svg'].includes(e.kind) && e.content);
+    const request = needs.find(n => n.ids.includes(j.id));
+    const overview = el('section', { className: 'job-overview', ariaLabel: 'Job summary' });
+    overview.append(el('p', { className: 'state', style: `color:${STATE_COLOR[j.status] || '#e6e6e6'}`, textContent: STATE_LABEL[j.status] || j.status }));
+    overview.append(el('p', { className: 'job-time', textContent: [
+      j.claimed_at && `Latest run ${fmtAge(j.claimed_at)}`,
+      j.last_heartbeat && !j.terminal && `Heartbeat ${fmtAge(j.last_heartbeat)}`,
+      j.resolved_at && `Finished ${fmtAge(j.resolved_at)}`,
+    ].filter(Boolean).join(' · ') }));
+    const brief = (label, text) => overview.append(el('div', {}, [
+      el('div', { className: 'label', textContent: label }),
+      el('p', { className: 'brief', textContent: preview(text) }),
+    ]));
+    brief('Task', j.prompt?.trim().split(/\r?\n/)[0].replace(/^#+\s*/, '') || j.completion || j.type || 'No task recorded');
+    if (request) brief(`Needs you · ${request.age}`, request.ask);
+    else if (['blocked', 'deferred'].includes(j.status)) {
+      const hard = (j.depends_on || []).filter(d => d.kind === 'hard').map(d => d.id);
+      brief('Waiting on', j.status === 'blocked' && hard.length
+        ? `Dependency jobs: ${hard.map(id => '#' + id).join(', ')}`
+        : 'The exact waiting reason is not available in this view.');
     }
+    if (j.verdict) brief('Acceptance check', j.verdict);
+    brief(j.terminal ? 'Outcome' : 'Last report', j.result || (!detailsLoaded.has(j.id) ? 'Loading full details…' : j.terminal ? 'No result recorded.' : 'No result reported yet.'));
+    if (latest) brief(`Latest update · ${fmtAge(latest.created_at)}`, latest.content);
+    else if (!j.terminal && detailsLoaded.has(j.id)) brief('Latest update', 'No progress update recorded.');
+    const relations = el('dl');
+    if (j.enqueued_by?.kind === 'worker') linkRow(relations, 'Parent job', [j.enqueued_by.job]);
+    linkRow(relations, 'Depends on', depsOf(j));
+    linkRow(relations, 'Dependent jobs', dependentsOf(j.id));
+    const children = [...jobs.values()].filter(c => c.enqueued_by?.kind === 'worker' && c.enqueued_by.job === j.id).map(c => c.id);
+    linkRow(relations, 'Child jobs in this view', children);
+    const dl = el('dl');
+    for (const [label, value] of [['Type', j.type], ['Priority', j.priority], ['Model', j.model], ['Goal', j.completion], ['Remediation', j.remediation], ['Fix', j.remediation_fix], ['Requeue', j.remediation_requeue], ['Remediated by', j.remediated_by], ['Origin', j.fork_source || 'fresh'], ['Enqueued by', j.enqueued_by?.kind || 'unknown'], ['Tokens', j.tokens_spent?.toLocaleString()], ['Claimed by', j.claimed_by], ['Session', j.session_id]]) row(dl, label, value);
+    for (const [label, key] of [['Created', 'created_at'], ['Claimed', 'claimed_at'], ['Heartbeat', 'last_heartbeat'], ['Resolved', 'resolved_at']]) {
+      if (j[key]) row(dl, label, `${fmtAbs(j[key])} (${fmtAge(j[key])})`);
+    }
+    const sections = [el('div', { className: 'bar' }, [back, el('h2', { textContent: `Job #${j.id}` })]), overview, relations];
+    if (connectionError || watchError) sections.push(el('p', { className: 'connection-note', textContent: connectionError || watchError }));
+    if (!detailsLoaded.has(j.id)) sections.push(el('p', { role: 'status', textContent: 'Loading full details…' }));
+    if (j.result) sections.push(section('Full result', el('p', { className: 'log-text', textContent: j.result })));
+    if (latest || logs.length) sections.push(section(`Activity (${logs.length})`, el('div', { className: 'log-list' }, [...logs].reverse().map(renderLogEntry)), 'activity'));
+    if ('prompt' in j) sections.push(section('Task details', el('p', { className: 'log-text', textContent: j.prompt || 'No task text recorded.' })));
+    sections.push(section('Metadata', dl));
     const inbox = Array.isArray(j.instructs) ? j.instructs : [];
-    if (inbox.length) {
-      sections.push(el('div', { className: 'log-head', textContent: `worker inbox (${inbox.length})` }));
-      sections.push(el('div', { className: 'log-list' }, inbox.map(renderInstruct)));
-    }
-    sections.push(el('div', { className: 'ctl-head', textContent: 'owner controls' }));
-    sections.push(controlBox(j, 'send_triage', 'send a message to the triage queue',
-      'a note for the hub about this job…', 'send to triage'));
-    if (j.status === 'claimed') {
-      sections.push(controlBox(j, 'instruct', 'instruct / redirect the running worker',
-        'an instruction the worker will pick up between steps…', 'instruct worker'));
-    } else {
-      sections.push(el('div', { className: 'ctl-box' }, [
-        el('div', { className: 'label', textContent: `instruct: unavailable (worker runs only while claimed; this job is ${j.status})` }),
-      ]));
-    }
-    if (rest.length) {
-      sections.push(el('div', { className: 'log-head', textContent: `log (${rest.length})` }));
-      sections.push(el('div', { className: 'log-list' }, rest.map(renderLogEntry)));
-    }
+    if (inbox.length) sections.push(section(`Worker inbox (${inbox.length})`, el('div', { className: 'log-list' }, inbox.map(renderInstruct)), 'inbox'));
+    const controls = el('div', {}, controlBox(j, 'send_triage', 'Send a message to the triage queue', 'A note about this job…', 'Send to triage'));
+    if (j.status === 'claimed') controls.append(controlBox(j, 'instruct', 'Instruct the running worker', 'An instruction for the worker…', 'Instruct worker'));
+    sections.push(section('Send a message', controls));
     detail.replaceChildren(...sections);
   };
   const renderPanelBody = (p) => {
@@ -445,21 +409,71 @@ async function mountOperations(conn, root) {
     });
     return frame;
   };
+  const readNeeds = (p) => {
+    const doc = new DOMParser().parseFromString(p.html || '', 'text/html');
+    const list = doc.body.firstElementChild;
+    if (doc.body.children.length !== 1 || list?.tagName !== 'OL' || [...doc.body.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) return null;
+    if ([...list.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) return null;
+    const entries = [];
+    for (const li of list.children) {
+      const paragraphs = [...li.children].filter(p => p.tagName === 'P');
+      if (li.tagName !== 'LI' || li.children.length !== paragraphs.length + 1 || li.lastElementChild.tagName !== 'SMALL') return null;
+      if ([...li.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) return null;
+      const ids = paragraphs.flatMap(p => [...p.textContent.matchAll(/\(job (\d+)\)/g)].map(m => Number(m[1])));
+      const metadata = li.lastElementChild.textContent;
+      const ask = paragraphs.length ? paragraphs.map(p => p.textContent.replace(/\(job \d+\)/g, '').trim()).join(' ') : metadata;
+      const age = metadata.match(/\b\d+[smhd] ago\b/)?.[0] || 'Age unavailable';
+      if (!ask || (paragraphs.length && !ids.length)) return null;
+      entries.push({ ask, age, ids, headset: /headset|controller|\bworn\b/i.test(li.textContent) });
+    }
+    return entries;
+  };
+  const renderNeeds = (p) => {
+    const body = el('div', { className: 'needs-groups' });
+    const groups = [
+      ['Headset checks', needs.filter(n => n.headset)],
+      ['Other requests', needs.filter(n => !n.headset)],
+    ];
+    for (const [name, entries] of groups) {
+      if (!entries.length) continue;
+      const group = el('details', {}, el('summary', { textContent: `${name} (${entries.length})` }));
+      group.dataset.panelSection = name;
+      for (const n of entries) {
+        const request = el('details', { className: 'need' }, [
+          el('summary', {}, [el('span', { className: 'need-ask', textContent: n.ask }), el('span', { className: 'need-age', textContent: n.age })]),
+          el('p', { textContent: n.ask }),
+          el('div', { className: 'links' }, n.ids.map(depLink)),
+        ]);
+        request.dataset.panelSection = n.ids.join(',') || n.ask;
+        group.append(request);
+      }
+      body.append(group);
+    }
+    if (!needs.length) body.append(renderPanelBody(p));
+    if (p.error && needs.length) body.prepend(el('p', { className: 'panel-err', textContent: `Requests may be stale: ${p.error}` }));
+    return el('section', { className: 'panel-box' }, [el('div', { className: 'panel-head', textContent: `Needs you · ${needs.length} items` }), body]);
+  };
   const renderPanel = (p) => {
-    const head = el('div', { className: 'panel-head' }, [
-      el('span', { className: 'panel-name', textContent: p.name }),
-      el('span', { className: 'panel-meta', textContent: p.ran_at ? `ran ${fmtAge(p.ran_at)}` : 'pending…' }),
+    const panel = el('details', { className: 'panel-box' }, [
+      el('summary', { textContent: `${p.name} · ${p.ran_at ? fmtAge(p.ran_at) : 'pending'}${p.error ? ' · error' : ''}` }),
+      renderPanelBody(p),
     ]);
-    if (p.error) head.append(el('span', { className: 'panel-badge', textContent: `⚠ ${p.error}`, title: p.error }));
-    return el('div', { className: 'panel-box' }, [head, renderPanelBody(p)]);
+    panel.dataset.panelSection = p.name;
+    return panel;
   };
   const applyPanelVisibility = () => {
-    panelsRegion.style.display = (openId == null && panels.size) ? '' : 'none';
+    panelsRegion.style.display = needsRegion.style.display = openId == null ? '' : 'none';
   };
   const renderPanels = () => {
-    const rows = [...panels.values()].sort((a, b) => a.name.localeCompare(b.name));
-    panelsRegion.replaceChildren(...rows.map(renderPanel));
-    applyPanelVisibility();
+    const expanded = new Set([...root.querySelectorAll('[data-panel-section][open]')].map(e => e.dataset.panelSection));
+    const requestPanel = [...panels.values()].find(p => p.name.toLowerCase() === 'needs you');
+    const parsed = requestPanel ? readNeeds(requestPanel) : null;
+    needs = parsed || [];
+    needsRegion.replaceChildren(...(requestPanel ? [parsed ? renderNeeds(requestPanel) : renderPanel(requestPanel)] : []));
+    panelsRegion.replaceChildren(...[...panels.values()].filter(p => p !== requestPanel).map(renderPanel));
+    for (const d of root.querySelectorAll('[data-panel-section]')) d.open = expanded.has(d.dataset.panelSection);
+    lastDetailSig = null;
+    render();
   };
   const render = () => {
     renderChips();
@@ -468,7 +482,7 @@ async function mountOperations(conn, root) {
       bar.style.display = list.style.display = 'none';
       detail.style.display = '';
       const j = jobs.get(openId);
-      const sig = openId + ' ' + JSON.stringify(j) + ' deps:' + dependentsOf(openId).join(',');
+      const sig = JSON.stringify([j, detailsLoaded.has(j.id), needs, connectionError, watchError, Math.floor(Date.now() / 30000), [...jobs.values()].map(c => [c.id, c.depends_on, c.enqueued_by])]);
       const typing = detail.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA';
       if (sig !== lastDetailSig && !typing && !ctlBusy) {
         const showing = lastDetailSig != null && shownJob === j.id;
@@ -477,8 +491,13 @@ async function mountOperations(conn, root) {
         restoreScroll(scrollers(detail), saved);
         lastDetailSig = sig;
       }
+    } else if (openId != null) {
+      lastDetailSig = null;
+      bar.style.display = list.style.display = 'none';
+      detail.style.display = '';
+      detail.replaceChildren(el('div', { className: 'bar' }, [el('button', { textContent: '‹ Queue', onclick: close }), el('h2', { textContent: `Job #${openId}` })]),
+        el('p', { role: 'status', textContent: connectionError || watchError || 'Waiting for job details. If this persists, check the job ID or reconnect.' }));
     } else {
-      if (openId != null && !jobs.has(openId)) openId = null;
       lastDetailSig = null;
       detail.style.display = 'none';
       bar.style.display = ''; list.style.display = '';
@@ -486,23 +505,23 @@ async function mountOperations(conn, root) {
     }
     applyPanelVisibility();
   };
+  render();
   const ticker = setInterval(render, 30000);
 
   try {
     await conn.subscribe('jobs', (msg) => {
-      if (msg.jobs) { subscribed = true; jobs.clear(); for (const j of msg.jobs) jobs.set(j.id, j); render(); applyDeepLink(); }
-      else if (msg.job_delta) { jobs.set(msg.job_delta.id, { ...jobs.get(msg.job_delta.id), ...msg.job_delta }); render(); applyDeepLink(); }
-      else if (msg.job_detail) { jobs.set(msg.job_detail.id, msg.job_detail); render(); applyDeepLink(); }
+      if (msg.jobs) { subscribed = true; jobs.clear(); for (const j of msg.jobs) jobs.set(j.id, j); render(); watch(openId); }
+      else if (msg.job_delta) { jobs.set(msg.job_delta.id, { ...jobs.get(msg.job_delta.id), ...msg.job_delta }); render(); watch(openId); }
+      else if (msg.job_detail) { detailsLoaded.add(msg.job_detail.id); watchError = ''; jobs.set(msg.job_detail.id, msg.job_detail); render(); watch(openId); }
       else if (msg.panels) { panels.clear(); for (const p of msg.panels) panels.set(p.name, p); renderPanels(); }
       else if (msg.panel_delta) { panels.set(msg.panel_delta.name, msg.panel_delta); renderPanels(); }
       else if (msg.panel_removed) { panels.delete(msg.panel_removed); renderPanels(); }
     });
   } catch (e) {
     clearInterval(ticker);
-    root.append(el('div', {
-      style: 'color:#e0584e;margin-top:10px',
-      textContent: `subscription ended: ${e && e.message ? e.message : e}`,
-    }));
+    connectionError = 'Connection ended. Reload to reconnect; displayed data may be stale.';
+    render();
+    root.append(el('p', { role: 'alert', className: 'connection-note', textContent: connectionError }));
   }
 }
 
@@ -671,9 +690,9 @@ export function createTimeline(conn, root) {
     const body = el('tbody');
     for (const j of rows) {
       const [icon, label] = verdict(j);
-      body.append(el('tr', {}, [`#${j.id}`, j.issue || '—', j.class, `${icon} ${label}`, stamp(j.enqueued), stamp(j.claimed),
+      body.append(el('tr', {}, [el('a', { href: `#/job/${j.id}`, textContent: `#${j.id}`, style: 'color:inherit' }), j.issue || '—', j.class, `${icon} ${label}`, stamp(j.enqueued), stamp(j.claimed),
         j.end_kind === 'live' ? 'Still running' : stamp(j.ended) + (j.end_kind === 'estimated' ? ' ◇ estimated' : ''), mb(j.ram_cap_mb), mb(j.ram_peak_mb), mb(j.ram_reserved_mb)]
-        .map(textContent => el('td', { textContent }))));
+        .map(content => el('td', {}, content))));
     }
     table.replaceChildren(el('thead', {}, head), body);
   };
@@ -783,11 +802,12 @@ export function createTimeline(conn, root) {
 }
 
 export default async function mount(conn, root) {
-  const operations = /^#\/(queue|job\/\d+)/.test(location.hash);
+  const isOperations = () => location.hash !== '#/history';
+  const operations = isOperations();
+  window.addEventListener('hashchange', () => { if (isOperations() !== operations) location.reload(); });
   const nav = el('nav', { style: 'display:flex;gap:12px;margin:10px 0' });
-  for (const [label, hash] of [['History', '#/history'], ['Queue', '#/queue']]) {
+  for (const [label, hash] of [['Queue', '#/queue'], ['History / finished', '#/history']]) {
     const link = el('a', { textContent: label, href: hash, style: 'color:inherit;padding:8px 12px' });
-    link.onclick = event => { event.preventDefault(); location.hash = hash; location.reload(); };
     nav.append(link);
   }
   root.append(nav);

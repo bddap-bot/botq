@@ -245,7 +245,128 @@ def test_old_shell_cache_is_erased(page: Page, base: str) -> None:
     assert page.evaluate("caches.keys()") == []
 
 
+OPERATIONS_WASM_JS = r"""
+const enc = new TextEncoder(), dec = new TextDecoder();
+let frames = [], waiter;
+const rows = [
+  {id: 1, status: 'claimed', type: 'build', completion: 'The bundle builds.', created_at: 100, claimed_at: 200},
+  {id: 2, status: 'blocked', type: 'check', depends_on: [{id: 1, kind: 'hard'}]},
+  {id: 3, status: 'deferred', type: 'check'},
+];
+const panel = {name: 'needs you', html: '<ol><li><p>In a headset, check alignment. <small>(job 3)</small></p><small>check · 5d ago</small></li><li><p>Choose a color. <small>(job 4)</small></p><small>choice · 2d ago</small></li><li><small>equipment reserved, 3d ago</small></li></ol>'};
+const bytes = obj => enc.encode(JSON.stringify(obj));
+globalThis.emit = obj => { if (waiter) { const resolve = waiter; waiter = null; resolve(bytes(obj)); } else frames.push(bytes(obj)); };
+export default async function() {}
+export function init() {}
+export async function connect() {}
+export async function send(bytesIn) {
+  const req = JSON.parse(dec.decode(bytesIn));
+  if ('auth' in req) return bytes({ok:true});
+  if (req.op === 'sub_history') return bytes({history:{range:{start:0,end:3600},rows:[{id:1,claimed:200,ended:300,enqueued:100,class:'build',verdict:'accepted',end_kind:'resolved'}],truncated:false}});
+  globalThis.emit({panels:[panel]});
+  return bytes({jobs:rows});
+}
+export function recv() { return frames.length ? Promise.resolve(frames.shift()) : new Promise(resolve => {waiter = resolve;}); }
+export async function send_only(input) {
+  const req = JSON.parse(dec.decode(input));
+  if (req.op === 'history_range') {
+    globalThis.emit({history:{range:{start:req.start,end:req.end},rows:[{id:1,claimed:req.end-60,ended:req.end-30,enqueued:req.end-90,class:'build',verdict:'accepted',end_kind:'resolved'}],truncated:false}});
+    return;
+  }
+  if (req.op === 'watch' && req.job_id) {
+    const row = rows.find(j => j.id === req.job_id);
+    if (row) globalThis.emit({job_detail:{...row,prompt:'Prepare sample bundle',result:null,log:[{kind:'text',content:'Build passes; packaging next.',created_at:300}]}});
+  }
+}
+"""
+
+
+def test_operations_routes_and_summary(page: Page, base: str) -> None:
+    page.add_init_script('Date.now = () => 600000')
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.reload()
+    page.locator('a.jobs-card[href="#/job/1"]').click()
+    page.locator('.job-overview', has_text='Prepare sample bundle').wait_for()
+    assert page.url.endswith('#/job/1')
+    assert 'Build passes; packaging next.' in page.locator('.job-overview').inner_text()
+    assert 'The bundle builds.' not in page.locator('.job-overview').inner_text()
+    page.reload()
+    page.locator('.job-overview', has_text='Prepare sample bundle').wait_for()
+    page.get_by_role('button', name='‹ Queue').click()
+    assert page.url.endswith('#/queue')
+    page.go_back()
+    page.locator('.jobs-detail h2', has_text='Job #1').wait_for()
+    page.get_by_role('button', name='‹ Queue').click()
+    page.locator('a.jobs-card[href="#/job/2"]').click()
+    page.locator('.jobs-detail a[href="#/job/1"]').click()
+    page.go_back()
+    page.locator('.jobs-detail h2', has_text='Job #2').wait_for()
+    page.evaluate("location.hash = '#/job/9'")
+    page.locator('.jobs-detail h2', has_text='Job #9').wait_for()
+    assert 'Waiting for job details' in page.locator('.jobs-detail').inner_text()
+    page.go_back()
+    page.locator('.jobs-detail h2', has_text='Job #2').wait_for(timeout=1000)
+
+
+def test_needs_and_stream_updates(page: Page, base: str) -> None:
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.reload()
+    page.get_by_text('Other requests (2)', exact=True).click()
+    assert page.locator('.need-age', has_text='3d ago').is_visible()
+    page.get_by_text('Headset checks (1)', exact=True).click()
+    assert page.locator('.need-age', has_text='5d ago').is_visible()
+    page.locator('.need summary').first.click()
+    page.evaluate("emit({panel_delta:{name:'needs you',html:'<ol><li><p>In a headset, check alignment. <small>(job 3)</small></p><small>check · 6d ago</small></li></ol>'}})")
+    page.locator('.need-age', has_text='6d ago').wait_for()
+    assert page.locator('.need[open]').count() == 1
+    page.locator('.need a[href="#/job/3"]').click()
+    page.locator('.job-overview', has_text='Needs you · 6d ago').wait_for()
+    assert 'In a headset, check alignment.' in page.locator('.job-overview').inner_text()
+    page.evaluate("location.hash = '#/job/1'")
+    page.locator('.job-overview', has_text='Prepare sample bundle').wait_for()
+    page.get_by_text('Send a message', exact=True).click()
+    draft = page.get_by_role('textbox', name='Instruct the running worker')
+    draft.fill('Keep this draft')
+    page.evaluate("emit({job_delta:{id:1,status:'claimed',last_heartbeat:500}})")
+    page.wait_for_timeout(50)
+    assert draft.input_value() == 'Keep this draft'
+    page.get_by_text('Activity (1)', exact=True).click()
+    page.evaluate("emit({job_detail:{id:1,status:'claimed',log:[{kind:'text',content:'One'},{kind:'text',content:'Two'}]}})")
+    page.get_by_text('Activity (2)', exact=True).wait_for()
+    assert page.locator('details[data-section="activity"][open]').count() == 1
+    assert 'Loading full details' not in page.locator('.jobs-detail').inner_text()
+    assert page.get_by_role('textbox', name='Instruct the running worker').input_value() == 'Keep this draft'
+    page.get_by_role('button', name='‹ Queue').click()
+    search = page.get_by_role('searchbox', name='Search jobs')
+    search.fill('absent')
+    assert 'No jobs match' in page.locator('.jobs-list').inner_text()
+    search.fill('')
+    page.get_by_role('button', name='Running').click()
+    assert page.locator('.jobs-card').count() == 1
+    assert page.get_by_role('button', name='Running').get_attribute('aria-pressed') == 'true'
+    page.evaluate("emit({panel_delta:{name:'needs you',html:'<ol><li><p>Recognized <small>(job 3)</small></p><small>5d ago</small></li><li>Unrecognized request</li></ol>'}})")
+    page.locator('details.panel-box > summary', has_text='needs you').click()
+    frame = page.frame_locator('details.panel-box iframe').first
+    assert 'Unrecognized request' in frame.locator('body').inner_text()
+
+
+def test_history_job_links(page: Page, base: str) -> None:
+    page.route('**/botq_dash_wasm.js', lambda r: r.fulfill(content_type='text/javascript', body=OPERATIONS_WASM_JS))
+    save_token(page, base)
+    page.goto(base + '?history#/history')
+    page.get_by_text('Data table · 1 jobs', exact=True).click()
+    page.locator('td a[href="#/job/1"]').click()
+    page.locator('.job-overview', has_text='Prepare sample bundle').wait_for()
+    page.go_back()
+    page.locator('.tl').wait_for()
+
+
 TESTS: list[tuple[Callable[[Page, str], None], bool]] = [
+    (test_operations_routes_and_summary, False),
+    (test_needs_and_stream_updates, False),
+    (test_history_job_links, False),
     (test_pasted_token_survives_reload, False),
     (test_saved_token_reconnects, False),
     (test_pasted_token_is_saved, False),
@@ -273,7 +394,7 @@ def main() -> None:
                 "**/botq_dash_wasm.js",
                 lambda route: route.fulfill(content_type="text/javascript", body=STUB_WASM_JS),
             )
-            if test not in (test_shipped_bundle_mounts, test_dependencies_link_both_ways):
+            if test not in (test_shipped_bundle_mounts, test_dependencies_link_both_ways, test_operations_routes_and_summary, test_needs_and_stream_updates, test_history_job_links):
                 context.route(
                     "**/ui/bundle.js",
                     lambda route: route.fulfill(content_type="text/javascript", body=STUB_UI),

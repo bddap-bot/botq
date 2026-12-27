@@ -22,7 +22,9 @@ classical trust root, and only for this one static page).
 3. On a phone: open the URL, paste, then **Add to Home Screen** for an app-like
    launcher (PWA).
 
-The dashboard provides a history timeline (`#/history`) and an operational queue
-(`#/queue`, `#/job/<id>`).
+The dashboard opens on the operational queue (`#/queue`), with running jobs first
+and grouped requests for attention. Job links (`#/job/<id>`) show status, the task,
+the latest report and activity before expandable details. History (`#/history`)
+provides the timeline and a data table linking to individual jobs.
 
 The page speaks the protocol in [`PROTOCOL.md`](PROTOCOL.md).
