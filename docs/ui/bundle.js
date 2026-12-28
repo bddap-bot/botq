@@ -97,18 +97,6 @@ const STYLE = `
 
   .inbox-undrained { color:#e0584e; font-weight:600; }
 
-  .ctl-box { display:flex; flex-direction:column; gap:7px; max-width:820px; margin-bottom:14px; }
-  .ctl-box .label { color:#9a9a9a; font-size:12px; }
-  .ctl-box textarea { width:100%; min-height:56px; resize:vertical; background:#141416; color:#e6e6e6;
-    border:1px solid #2a2a2e; border-radius:6px; padding:9px; font:inherit; }
-  .ctl-box .actions { display:flex; gap:8px; align-items:center; }
-  .ctl-box button { background:#1d1d20; color:#e6e6e6; border:1px solid #34343a; border-radius:6px;
-    padding:9px 13px; font:inherit; cursor:pointer; min-height:38px; }
-  .ctl-box button:hover { background:#26262b; }
-  .ctl-box button:disabled { opacity:.5; cursor:default; }
-  .ctl-status { font-size:12px; color:#8a8a8a; }
-  .ctl-status.ok { color:#5ec27a; } .ctl-status.err { color:#e0584e; }
-
   .jobs-panels { display:flex; flex-direction:column; gap:8px; margin:0 0 12px; }
   .panel-box { border:1px solid #1f1f23; border-radius:8px; background:#0e0e10; overflow:hidden; }
   .panel-head { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; padding:8px 10px;
@@ -117,7 +105,7 @@ const STYLE = `
   .panel-err { color:#e0584e; padding:10px; white-space:pre-wrap; word-break:break-word; }
   a.jobs-card { color:inherit; text-decoration:none; }
   a.dep-link { text-decoration:none; }
-  :is(a,button,input,select,summary,textarea):focus-visible { outline:2px solid #7db3e6; outline-offset:3px; }
+  :is(a,button,input,select,summary):focus-visible { outline:2px solid #7db3e6; outline-offset:3px; }
   .job-overview { max-width:820px; display:grid; gap:10px; margin-bottom:16px; }
   .job-overview p { margin:0; overflow-wrap:anywhere; }
   .job-overview .state { font-size:18px; font-weight:650; }
@@ -161,8 +149,6 @@ async function mountOperations(conn, root) {
   let needs = [];
   let lastDetailSig = null;
   let shownJob = null;
-  const ctlDraft = { send_triage: '', instruct: '' };
-  let ctlBusy = false;
   const search = el('input', {
     id: 'jobs-search', type: 'search', placeholder: 'Search job ID / goal / type…', ariaLabel: 'Search jobs',
     autocomplete: 'off', spellcheck: false,
@@ -385,37 +371,10 @@ async function mountOperations(conn, root) {
     ]),
     el('p', { className: 'log-text', textContent: i.preview || '' }),
   ]);
-  const controlBox = (j, op, label, placeholder, buttonText) => {
-    const status = el('span', { className: 'ctl-status' });
-    status.setAttribute('role', 'status');
-    status.setAttribute('aria-live', 'polite');
-    const ta = el('textarea', { placeholder, ariaLabel: label, value: ctlDraft[op] || '', spellcheck: true });
-    ta.addEventListener('input', () => { ctlDraft[op] = ta.value; });
-    const btn = el('button', { textContent: buttonText });
-    const submit = async () => {
-      const text = ta.value.trim();
-      if (!text) { status.textContent = 'nothing to send'; status.className = 'ctl-status err'; return; }
-      btn.disabled = true; ctlBusy = true; status.textContent = 'sending…'; status.className = 'ctl-status';
-      try {
-        await conn.send({ op, job_id: j.id, text });
-        status.textContent = 'sent ✓'; status.className = 'ctl-status ok';
-        ta.value = ''; ctlDraft[op] = '';
-      } catch (e) {
-        status.textContent = `error: ${e && e.message ? e.message : e}`; status.className = 'ctl-status err';
-      } finally { btn.disabled = false; ctlBusy = false; }
-    };
-    btn.addEventListener('click', submit);
-    return el('div', { className: 'ctl-box' }, [
-      el('div', { className: 'label', textContent: label }),
-      ta,
-      el('div', { className: 'actions' }, [btn, status]),
-    ]);
-  };
-
   const renderDetail = (j) => {
     const expanded = shownJob === j.id
       ? new Set([...detail.querySelectorAll('details[open]')].map(e => e.dataset.section)) : new Set();
-    if (shownJob !== j.id) { ctlDraft.send_triage = ''; ctlDraft.instruct = ''; shownJob = j.id; }
+    shownJob = j.id;
     const section = (title, content, id = title) => {
       const d = el('details', { className: 'job-section', open: expanded.has(id) }, [el('summary', { textContent: title }), content]);
       d.dataset.section = id;
@@ -464,9 +423,6 @@ async function mountOperations(conn, root) {
     sections.push(section('Metadata', dl));
     const inbox = Array.isArray(j.instructs) ? j.instructs : [];
     if (inbox.length) sections.push(section(`Worker inbox (${inbox.length})`, el('div', { className: 'log-list' }, inbox.map(renderInstruct)), 'inbox'));
-    const controls = el('div', {}, controlBox(j, 'send_triage', 'Send a message to the triage queue', 'A note about this job…', 'Send to triage'));
-    if (j.status === 'claimed') controls.append(controlBox(j, 'instruct', 'Instruct the running worker', 'An instruction for the worker…', 'Instruct worker'));
-    sections.push(section('Send a message', controls));
     detail.replaceChildren(...sections);
   };
   const renderPanelBody = (p) => {
@@ -563,8 +519,7 @@ async function mountOperations(conn, root) {
       detail.style.display = '';
       const j = jobs.get(openId);
       const sig = JSON.stringify([j, detailsLoaded.has(j.id), needs, connectionError, watchError, Math.floor(Date.now() / 30000), dispatcherSeen(), [...jobs.values()].map(c => [c.id, c.status, c.depends_on, c.enqueued_by])]);
-      const typing = detail.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA';
-      if (sig !== lastDetailSig && !typing && !ctlBusy) {
+      if (sig !== lastDetailSig) {
         const showing = lastDetailSig != null && shownJob === j.id;
         const saved = showing ? captureScroll(scrollers(detail)) : new Map();
         renderDetail(j);

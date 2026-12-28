@@ -248,6 +248,7 @@ def test_old_shell_cache_is_erased(page: Page, base: str) -> None:
 OPERATIONS_WASM_JS = r"""
 const enc = new TextEncoder(), dec = new TextDecoder();
 let frames = [], waiter, reject;
+globalThis.sentOps = [];
 const rows = [
   {id: 1, status: 'claimed', type: 'build', completion: 'The bundle builds.', created_at: 100, claimed_at: 200},
   {id: 2, status: 'blocked', type: 'check', depends_on: [{id: 1, kind: 'hard'}]},
@@ -262,6 +263,7 @@ export async function connect() {}
 export async function send(bytesIn) {
   const req = JSON.parse(dec.decode(bytesIn));
   if ('auth' in req) return bytes({ok:true});
+  sentOps.push(req.op);
   if (req.op === 'sub_history') return bytes({history:{range:{start:0,end:3600},rows:[{id:1,claimed:200,ended:300,enqueued:100,class:'build',verdict:'accepted',end_kind:'resolved'}],truncated:false}});
   globalThis.emit({panels:[panel]});
   return bytes({jobs:rows});
@@ -270,6 +272,7 @@ export function recv() { return frames.length ? Promise.resolve(frames.shift()) 
 globalThis.fail = () => reject(new Error('closed'));
 export async function send_only(input) {
   const req = JSON.parse(dec.decode(input));
+  sentOps.push(req.op);
   if (req.op === 'history_range') {
     globalThis.emit({history:{range:{start:req.start,end:req.end},rows:[{id:1,claimed:req.end-60,ended:req.end-30,enqueued:req.end-90,class:'build',verdict:'accepted',end_kind:'resolved'}],truncated:false}});
     return;
@@ -466,18 +469,16 @@ def test_needs_and_stream_updates(page: Page, base: str) -> None:
     assert 'In a headset, check alignment.' in page.locator('.job-overview').inner_text()
     page.evaluate("location.hash = '#/job/1'")
     page.locator('.job-overview', has_text='Prepare sample bundle').wait_for()
-    page.get_by_text('Send a message', exact=True).click()
-    draft = page.get_by_role('textbox', name='Instruct the running worker')
-    draft.fill('Keep this draft')
     page.evaluate("emit({job_delta:{id:1,status:'claimed',last_heartbeat:500}})")
-    page.wait_for_timeout(50)
-    assert draft.input_value() == 'Keep this draft'
     page.get_by_text('Activity (1)', exact=True).click()
     page.evaluate("emit({job_detail:{id:1,status:'claimed',log:[{kind:'text',content:'One'},{kind:'text',content:'Two'}]}})")
     page.get_by_text('Activity (2)', exact=True).wait_for()
     assert page.locator('details[data-section="activity"][open]').count() == 1
     assert 'Loading full details' not in page.locator('.jobs-detail').inner_text()
-    assert page.get_by_role('textbox', name='Instruct the running worker').input_value() == 'Keep this draft'
+    assert page.locator('.jobs-detail').locator('input, textarea, select, form').count() == 0
+    assert [b.inner_text() for b in page.locator('.jobs-detail button').all()] == ['‹ Queue']
+    ops = page.evaluate('sentOps')
+    assert set(ops) == {'sub_jobs', 'watch'}, ops
     page.get_by_role('button', name='‹ Queue').click()
     search = page.get_by_role('searchbox', name='Search jobs')
     search.fill('absent')

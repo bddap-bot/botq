@@ -37,10 +37,7 @@ little-endian `u32` byte length, then that many bytes of UTF-8 JSON.
    - `{"panel_removed": "<name>"}`.
 
 After `sub_jobs` the client sends only `{"op": "watch", "job_id": <int or null>}`,
-which selects the job that `job_detail` follows, and reply-free writes, `{"op": "send_triage" |
-"instruct", "job_id": <int>, "text": "<string>"}`: a note about the job for
-whoever triages the queue, or an instruction to the agent running a `claimed`
-job.
+which selects the job that `job_detail` follows and gets no reply.
 
 ### History subscription
 
@@ -58,7 +55,7 @@ range and causes a fresh snapshot, even if unchanged. Bounds are integer Unix
 seconds: `start >= 0`, `end > start`, and at most 31 days apart. Invalid JSON,
 operations, or ranges return `{"error":"<message>"}` without changing the range
 or ending the subscription. History control frames exceeding 1024 bytes close
-the stream. Queue instructions are not supported on this subscription.
+the stream.
 
 Rows are ordered by claim time (enqueue time when absent), then id. At most
 10,000 rows are returned; `truncated: true` means narrow the range. Rows include
